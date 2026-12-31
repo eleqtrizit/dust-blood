@@ -21,6 +21,8 @@ pub struct WalkOptions {
     pub ignore_hidden: bool = false,
     pub follow_links: bool = false,
     pub threads: Option<u64> = .None,
+    pub prune_only_dir: bool = false,
+    pub max_kept_files_per_dir: Option<u64> = .None,
 }
 
 /// Result of walking one or more root paths.
@@ -49,6 +51,7 @@ struct SeqFrame {
     meta: EntryMeta,
     subdirs: Vec<SubdirEntry>,
     children: Vec<Node>,
+    folded_bytes: u64,
     has_ancestor: bool,
 }
 
@@ -69,6 +72,7 @@ struct DirResult {
     depth: u64,
     meta: EntryMeta,
     files: Vec<Node>,
+    folded_bytes: u64,
 }
 
 /// Normalizes a path by collapsing duplicate separators, interior `.` segments, and trailing
@@ -596,6 +600,46 @@ priv fn try_open_child_dir_at(parent: std.os.DirFd, raw_path: [u8]) -> Option<st
     }
 }
 
+priv fn min_heap_push_u64(mut heap: Vec<u64>, val: u64) {
+    let pos = heap.len()
+    heap.push(val)
+    while pos > 0u64 {
+        let parent = (pos - 1u64) / 2u64
+        if heap[pos] < heap[parent] {
+            let tmp = heap[pos]
+            heap[pos] = heap[parent]
+            heap[parent] = tmp
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn min_heap_replace_root_u64(mut heap: Vec<u64>, val: u64) {
+    heap[0u64] = val
+    let len = heap.len()
+    let pos = 0u64
+    loop {
+        let left = 2u64 * pos + 1u64
+        let right = left + 1u64
+        let smallest = pos
+        if left < len && heap[left] < heap[smallest] {
+            smallest = left
+        }
+        if right < len && heap[right] < heap[smallest] {
+            smallest = right
+        }
+        if smallest == pos {
+            break
+        }
+        let tmp = heap[pos]
+        heap[pos] = heap[smallest]
+        heap[smallest] = tmp
+        pos = smallest
+    }
+}
+
 fn scan_directory_with_fd(
     move initial_fd: Option<std.os.DirFd>,
     dir_path: str,
@@ -606,8 +650,10 @@ fn scan_directory_with_fd(
     opts: WalkOptions,
     compiled: CompiledFilters,
     mut dir_buf: std.bytes.Bytes,
+    mut top_k: Vec<u64>,
     mut files_out: Vec<Node>,
     mut subdirs_out: Vec<SubdirEntry>,
+    mut folded_bytes_out: u64,
     mut errors: RuntimeErrors,
     eintr_counter: std.sync.Atomic<u64>,
     progress: ProgressState,
@@ -618,6 +664,13 @@ fn scan_directory_with_fd(
     let has_fs_limit = !opts.allowed_filesystems.is_empty()
     let need_inode = has_fs_limit || opts.follow_links
     let progress_on = progress_is_enabled(progress)
+    let has_regex_filter = !compiled.filters.is_empty() || !compiled.invert_filters.is_empty()
+    let can_fold_files = !has_ignore_dirs
+        && !compiled.has_file_filter
+        && !opts.follow_links
+        && opts.by_filetime.is_none()
+        && (opts.prune_only_dir || opts.max_kept_files_per_dir.is_some())
+    let max_kept = opts.max_kept_files_per_dir ?? std.u64.MAX
     let stat_flags = if opts.follow_links { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
     let parent_dev = match dir_meta.inode_device {
         .Some(id) => id.dev
@@ -652,6 +705,8 @@ fn scan_directory_with_fd(
         let subdirs_mark = subdirs_out.len()
         let dir_files: u64 = 0u64
         let dir_bytes: u64 = 0u64
+        let dir_folded: u64 = 0u64
+        top_k.clear()
         let cur = std.os.DirCursor.new()
         let interrupted = false
 
@@ -673,11 +728,15 @@ fn scan_directory_with_fd(
                 continue
             }
 
-            let entry_name = decode_utf8_lossy(name_slice)
-            let child_path = join_child_path(dir_path, entry_name)
-
-            if has_ignore_dirs && is_ignored_path(child_path, opts.ignore_directories, compiled.has_abs_ignore) {
-                continue
+            let pre_child_path: Option<str> = if has_ignore_dirs {
+                let entry_name = decode_utf8_lossy(name_slice)
+                let cp = join_child_path(dir_path, entry_name)
+                if is_ignored_path(cp, opts.ignore_directories, compiled.has_abs_ignore) {
+                    continue
+                }
+                .Some(cp)
+            } else {
+                .None
             }
 
             let meta = if opts.by_filecount
@@ -710,6 +769,42 @@ fn scan_directory_with_fd(
                 }
             }
 
+            if can_fold_files && !meta.is_dir && !meta.is_hardlink {
+                let eff_size = if opts.by_filecount {
+                    if meta.is_file { 1u64 } else { 0u64 }
+                } else {
+                    meta.size
+                }
+                let should_fold = if opts.prune_only_dir && dir_depth > 0u64 {
+                    true
+                } else if max_kept == 0u64 {
+                    true
+                } else if max_kept == std.u64.MAX {
+                    false
+                } else if top_k.len() < max_kept {
+                    min_heap_push_u64(mut top_k, eff_size)
+                    false
+                } else {
+                    let kth_min = top_k[0u64]
+                    if eff_size < kth_min {
+                        true
+                    } else {
+                        if eff_size > kth_min {
+                            min_heap_replace_root_u64(mut top_k, eff_size)
+                        }
+                        false
+                    }
+                }
+                if should_fold {
+                    dir_folded = walker_saturating_add_u64(dir_folded, eff_size)
+                    if progress_on {
+                        dir_files += 1u64
+                        dir_bytes = walker_saturating_add_u64(dir_bytes, eff_size)
+                    }
+                    continue
+                }
+            }
+
             if compiled.has_file_filter {
                 let is_file_for_filter = if meta.is_file {
                     true
@@ -727,12 +822,30 @@ fn scan_directory_with_fd(
                     if compiled.has_time_filter && matches_any_time_filter_exclusion(opts, meta.times) {
                         continue
                     }
-                    if !compiled.filters.is_empty() && is_filtered_out_due_to_regex(compiled.filters, child_path) {
-                        continue
+                    if has_regex_filter {
+                        let cp = match move pre_child_path {
+                            .Some(p) => p
+                            .None => {
+                                let entry_name = decode_utf8_lossy(name_slice)
+                                join_child_path(dir_path, entry_name)
+                            }
+                        }
+                        if !compiled.filters.is_empty() && is_filtered_out_due_to_regex(compiled.filters, cp) {
+                            continue
+                        }
+                        if !compiled.invert_filters.is_empty() && is_filtered_out_due_to_invert_regex(compiled.invert_filters, cp) {
+                            continue
+                        }
+                        pre_child_path = .Some(cp)
                     }
-                    if !compiled.invert_filters.is_empty() && is_filtered_out_due_to_invert_regex(compiled.invert_filters, child_path) {
-                        continue
-                    }
+                }
+            }
+
+            let child_path = match move pre_child_path {
+                .Some(p) => p
+                .None => {
+                    let entry_name = decode_utf8_lossy(name_slice)
+                    join_child_path(dir_path, entry_name)
                 }
             }
 
@@ -783,6 +896,7 @@ fn scan_directory_with_fd(
             continue
         }
 
+        folded_bytes_out = walker_saturating_add_u64(folded_bytes_out, dir_folded)
         if progress_on {
             progress_record_batch(progress, 1u64, dir_files, dir_bytes)
         }
@@ -824,6 +938,8 @@ fn walk_single_root_seq(
 
     let root_files: Vec<Node> = []
     let root_subdirs: Vec<SubdirEntry> = []
+    let root_folded: u64 = 0u64
+    let top_k: Vec<u64> = []
     let open_fd_count: u64 = 0u64
     let fd_stack: Vec<Option<std.os.DirFd>> = Vec.new_linear()
     let root_fd = scan_directory_with_fd(
@@ -836,8 +952,10 @@ fn walk_single_root_seq(
         opts,
         compiled,
         mut dir_buf,
+        mut top_k,
         mut root_files,
         mut root_subdirs,
+        mut root_folded,
         mut errors,
         eintr_counter,
         progress,
@@ -855,6 +973,7 @@ fn walk_single_root_seq(
         meta: root_meta,
         subdirs: root_subdirs,
         children: root_files,
+        folded_bytes: root_folded,
         has_ancestor: root_has_anc,
     })
 
@@ -879,6 +998,9 @@ fn walk_single_root_seq(
                 opts,
                 compiled,
             )
+            if frame.folded_bytes > 0u64 {
+                dir_node.size = walker_saturating_add_u64(dir_node.size, frame.folded_bytes)
+            }
             if rollup_in_walk {
                 rollup_dir_node(mut dir_node, by_filetime)
             }
@@ -921,6 +1043,7 @@ fn walk_single_root_seq(
 
         let child_files: Vec<Node> = []
         let child_subdirs: Vec<SubdirEntry> = []
+        let child_folded: u64 = 0u64
         let child_fd = scan_directory_with_fd(
             move child_initial_fd,
             sub.dir_path,
@@ -931,8 +1054,10 @@ fn walk_single_root_seq(
             opts,
             compiled,
             mut dir_buf,
+            mut top_k,
             mut child_files,
             mut child_subdirs,
+            mut child_folded,
             mut errors,
             eintr_counter,
             progress,
@@ -949,6 +1074,7 @@ fn walk_single_root_seq(
             meta: sub.meta,
             subdirs: child_subdirs,
             children: child_files,
+            folded_bytes: child_folded,
             has_ancestor: child_has_anc,
         })
     }
@@ -1019,6 +1145,9 @@ fn assemble_dir_tree(
             opts,
             compiled,
         )
+        if res.folded_bytes > 0u64 {
+            dir_node.size = walker_saturating_add_u64(dir_node.size, res.folded_bytes)
+        }
         if rollup_in_walk {
             rollup_dir_node(mut dir_node, by_filetime)
         }
@@ -1067,6 +1196,7 @@ fn walk_single_root_par(
 
     std.tasks.for_n_unordered(num_workers, num_workers) { _worker_idx =>
         let dir_buf = std.bytes.Bytes.with_capacity(WALKER_DIR_BUF_CAP)
+        let top_k: Vec<u64> = []
         let local_results: Vec<DirResult> = []
         let local_errors = runtime_errors_new()
 
@@ -1081,6 +1211,7 @@ fn walk_single_root_par(
                 let .Some(job) = std.mem.replace(mut cur_job_opt, .None) else { break }
                 let local_files: Vec<Node> = []
                 let local_subdirs: Vec<SubdirEntry> = []
+                let local_folded: u64 = 0u64
                 let open_fd = scan_directory_with_fd(
                     std.mem.replace(mut cur_fd, .None),
                     job.dir_path,
@@ -1091,8 +1222,10 @@ fn walk_single_root_par(
                     opts,
                     compiled,
                     mut dir_buf,
+                    mut top_k,
                     mut local_files,
                     mut local_subdirs,
+                    mut local_folded,
                     mut local_errors,
                     eintr_counter,
                     progress,
@@ -1114,6 +1247,7 @@ fn walk_single_root_par(
                                 depth: job.depth,
                                 meta: job.meta,
                                 files: local_files,
+                                folded_bytes: local_folded,
                             })
                             break
                         }
@@ -1174,6 +1308,7 @@ fn walk_single_root_par(
                         depth: job.depth,
                         meta: job.meta,
                         files: local_files,
+                        folded_bytes: local_folded,
                     })
 
                     cur_job_opt = .Some(DirJob {
@@ -1195,6 +1330,7 @@ fn walk_single_root_par(
                         depth: job.depth,
                         meta: job.meta,
                         files: local_files,
+                        folded_bytes: local_folded,
                     })
                     break
                 }

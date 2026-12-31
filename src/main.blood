@@ -175,6 +175,13 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     run_progress_loop(progress, simplified_dirs, progress_fmt, PROGRESS_TICK_NS)
                 }
                 let work_res: std.Result<(DisplayNode, RuntimeErrors), DustError> = try {
+                    let can_prune_files = !cfg.file_types && !cfg.only_file && cfg.filetime.is_none()
+                    let prune_only_dir = can_prune_files && cfg.only_dir
+                    let max_kept_files_per_dir: Option<u64> = if can_prune_files && number_of_lines < std.u64.MAX {
+                        .Some(number_of_lines)
+                    } else {
+                        .None
+                    }
                     let walked = walk_with_progress(simplified_dirs, WalkOptions {
                         ignore_directories,
                         filter_patterns: cfg.filter,
@@ -189,6 +196,8 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         ignore_hidden: cfg.ignore_hidden,
                         follow_links: cfg.dereference_links,
                         threads: cfg.threads,
+                        prune_only_dir,
+                        max_kept_files_per_dir,
                     }, progress)?
 
                     progress_set_preparing(progress)
