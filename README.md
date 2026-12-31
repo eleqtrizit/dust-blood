@@ -1,0 +1,71 @@
+# DustBlood (`dustb`)
+
+`dustblood` (installed as the `dustb` CLI binary) is a flag-compatible port of `dust` (v1.2.8) to the Blood programming language, with additional traversal and aggregation speed-ups.
+
+## Benchmarks (`dust 1.2.8` vs `dustb 0.1.0`)
+
+Measured on `/usr/share` on a 32-core Linux host with a warm page cache (1 warmup run followed by 5 interleaved runs).
+
+| Case | `dust 1.2.8` median (min to max) | `dustb 0.1.0` median (min to max) | Speed vs `dust` | Byte total parity (`-j -d 0 -o b`) |
+|---|---:|---:|---:|---|
+| `-P /usr/share` | 154.7 ms (150.7 to 156.7 ms) | 72.2 ms (71.5 to 74.0 ms) | 53.3% faster (2.14x) | `4956770304B` match |
+| `-P -s /usr/share` | 136.3 ms (126.8 to 142.8 ms) | 64.4 ms (64.2 to 66.0 ms) | 52.7% faster (2.12x) | `4317814158B` match |
+| `-P -T 1 /usr/share` | 1035.4 ms (1028.4 to 1037.9 ms) | 767.0 ms (759.6 to 775.0 ms) | 25.9% faster (1.35x) | `4956770304B` match |
+| `-P -D /usr/share` | 152.1 ms (145.1 to 161.4 ms) | 46.0 ms (45.3 to 46.1 ms) | 69.7% faster (3.30x) | `4956770304B` match |
+
+**Named limiter:** Parallel runtime is bounded by kernel VFS metadata syscalls (`openat`, `getdents64`, `fstatat`) across roughly 200,000 entries (10.6x scaling on 32 cores from 767.0 ms to 72.2 ms, and 46.0 ms under `-D`), plus roughly 26 ms of serial `assemble_dir_tree` sorting and top-K kept-file merging (`-P` at 72.2 ms vs `-P -D` at 46.0 ms).
+
+## Why `dustb` is faster
+
+`dustb` keeps exact output and byte-total parity with `dust 1.2.8` while avoiding work that cannot affect the displayed tree:
+
+- Skips hardlink deduplication and sorting for `st_nlink == 1` regular files and entire hardlink-free subtrees.
+- Opens child directories via relative `openat` (`DirFd`), continues directly into the first child directory locally, and batches progress updates per directory.
+- Defers UTF-8 path decoding and path joining until after `fstatat`, and folds unshowable single-link leaf files directly into their parent directory totals using a reusable top-K min-heap.
+- Expands tree nodes lazily in `aggregate.get_biggest` when popped from the max-heap instead of copying the full tree into an arena.
+
+See `DECISIONS.md` for full design rationale, per-optimization measurements, and rejected experiments.
+
+## Install
+
+Requires the `blood` toolchain (`v0.0.28`) and `just`.
+
+```bash
+just install
+```
+
+This builds the release binary and installs it to `~/.local/bin/dustb`. Verify the install:
+
+```bash
+which dustb
+dustb --version
+```
+
+## Usage
+
+```bash
+# Summarize the current directory
+dustb
+
+# Limit display depth to 2 levels
+dustb -d 2
+
+# Show directories only
+dustb -D
+
+# Use apparent file sizes instead of allocated disk blocks
+dustb -s
+
+# Output JSON
+dustb -j
+```
+
+## Verification
+
+Run the typecheck, linter, unit test suite, and differential oracle against `dust`:
+
+```bash
+just lint
+just test
+just oracle
+```
