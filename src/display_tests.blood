@@ -236,6 +236,32 @@ test "render_tree ANSI colors, LS_COLORS, and --dim" {
     assert got_dim.contains("\x1b[0m │")
 }
 
+test "render_tree empty directory receives LS_COLORS dir styling" {
+    let empty_dir = DisplayNode {
+        size: 4096u64,
+        name: "proj/empty_dir",
+        children: [],
+        is_dir: true,
+    }
+    let root = DisplayNode {
+        size: 8192u64,
+        name: "proj",
+        children: [empty_dir],
+        is_dir: true,
+    }
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        colors_on: true,
+        no_bars: true,
+        ls_colors_env: .Some(""),
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = "\x1b[31m4.0Ki\x1b[0m   ┌── \x1b[1;34mempty_dir\x1b[0m\n\x1b[31m8.0Ki\x1b[0m ┌─┴ \x1b[1;34mproj\x1b[0m\n"
+    std.r#test.assert_eq("empty dir ls_colors", got, want)
+}
+
 test "render_tree filecount (-f) and filetime (-m)" {
     let child = DisplayNode { size: 1000u64, name: "root/sub", children: [] }
     let root = DisplayNode { size: 1234u64, name: "root", children: [child] }

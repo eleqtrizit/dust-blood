@@ -83,6 +83,7 @@ pub struct DisplayNode {
     pub size: u64,
     pub name: str,
     pub children: Vec<DisplayNode>,
+    pub is_dir: bool = false,
 }
 
 /// Non-fatal filesystem errors accumulated during directory traversal.

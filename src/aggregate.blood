@@ -259,7 +259,12 @@ fn recursive_rebuilder(
             new_children.push(recursive_rebuilder(arena, allowed_nodes, child_idx))
         }
     }
-    build_display_node(move new_children, arena[current_idx].name, arena[current_idx].size)
+    build_display_node(
+        move new_children,
+        arena[current_idx].name,
+        arena[current_idx].size,
+        arena[current_idx].is_dir,
+    )
 }
 
 fn flat_rebuilder(
@@ -273,18 +278,30 @@ fn flat_rebuilder(
             size: arena[idx].size,
             name: arena[idx].name.clone(),
             children: [],
+            is_dir: arena[idx].is_dir,
         })
     }
-    build_display_node(move new_children, arena[root_idx].name, arena[root_idx].size)
+    build_display_node(
+        move new_children,
+        arena[root_idx].name,
+        arena[root_idx].size,
+        arena[root_idx].is_dir,
+    )
 }
 
-fn build_display_node(move children: Vec<DisplayNode>, name: str, size: u64) -> DisplayNode {
+fn build_display_node(
+    move children: Vec<DisplayNode>,
+    name: str,
+    size: u64,
+    is_dir: bool,
+) -> DisplayNode {
     let sorted = children
     sorted.sort_by { a, b => cmp_display_node(b, a) }
     DisplayNode {
         size: size,
         name: name.clone(),
         children: sorted,
+        is_dir: is_dir,
     }
 }
 

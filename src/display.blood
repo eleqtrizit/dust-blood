@@ -579,7 +579,7 @@ priv fn style_name(node: DisplayNode, text: str, ctx: RenderContext) -> str {
     if node.name == "(total)" || node.name == "(others)" || node.name == "(no extension)" {
         return text.clone()
     }
-    let is_dir = !node.children.is_empty()
+    let is_dir = node.is_dir || !node.children.is_empty()
     let raw_sgr = match ls_color_code_for(ctx.ls_colors, node.name, is_dir, false) {
         .Some(v) => v
         .None => return text.clone()
