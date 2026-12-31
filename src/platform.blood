@@ -166,11 +166,6 @@ pub fn is_symlink_path(path: str) -> bool needs { std.os.Libc } {
     std.sys.stat_meta(st).kind == std.sys.FileKind.Symlink
 }
 
-/// Reads the target of symbolic link `path`.
-pub fn read_link_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.read_link(path)?
-}
-
 /// Decodes arbitrary OS bytes to UTF-8, replacing invalid byte sequences with U+FFFD.
 pub fn decode_utf8_lossy(raw: [u8]) -> str {
     match try std.text.from_utf8_slice(raw) {

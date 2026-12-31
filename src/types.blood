@@ -113,40 +113,6 @@ pub enum DustError {
     Io { path: str, detail: str },
 }
 
-/// Compares two `Node`s by `(size, name, children)` ascending.
-pub fn cmp_node(a: Node, b: Node) -> Ordering {
-    if a.size < b.size {
-        return Ordering.Less
-    }
-    if a.size > b.size {
-        return Ordering.Greater
-    }
-    if a.name < b.name {
-        return Ordering.Less
-    }
-    if a.name > b.name {
-        return Ordering.Greater
-    }
-    cmp_node_lists(a.children, b.children)
-}
-
-fn cmp_node_lists(a: [Node], b: [Node]) -> Ordering {
-    let min_len = std.num.min(a.len(), b.len())
-    for i in 0..min_len {
-        let ord = cmp_node(a[i], b[i])
-        if ord != Ordering.Equal {
-            return ord
-        }
-    }
-    if a.len() < b.len() {
-        return Ordering.Less
-    }
-    if a.len() > b.len() {
-        return Ordering.Greater
-    }
-    Ordering.Equal
-}
-
 /// Compares two `DisplayNode`s by `(size, name, children)` ascending.
 pub fn cmp_display_node(a: DisplayNode, b: DisplayNode) -> Ordering {
     if a.size < b.size {

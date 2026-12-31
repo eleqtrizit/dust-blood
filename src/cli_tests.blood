@@ -40,7 +40,7 @@ test "cli help and version flags" {
     let h1 = try parse_args(["-h"])
     assert h1 is .Ok(CliAction.Help { .. })
     if h1 is .Ok(CliAction.Help { text }) {
-        assert text.contains("Usage: dustblood")
+        assert text.contains("Usage: dustb")
     }
 
     let h2 = try parse_args(["--reverse", "--help"])
@@ -49,7 +49,7 @@ test "cli help and version flags" {
     let v1 = try parse_args(["-V"])
     assert v1 is .Ok(CliAction.Version { .. })
     if v1 is .Ok(CliAction.Version { text }) {
-        assert text.contains("dustblood 0.1.0")
+        assert text.contains("dustb 0.1.0")
     }
 
     let v2 = try parse_args(["--version"])

@@ -19,7 +19,7 @@ test "decode_utf8_lossy handles valid ASCII, UTF-8, and invalid bytes" {
 test "stat_entry reads regular file, directory, and symlink metadata" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("dustblood-plat-")?
-        defer std.r#test.TempDir.close(move tmp) catch { _ => () }
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
 
         let file_path = tmp.join("sample.txt")?
         let payload = std.bytes.of_str("hello world 12345")
@@ -58,7 +58,7 @@ test "stat_entry reads regular file, directory, and symlink metadata" {
 
         assert is_symlink_path(link_path)
         assert !is_symlink_path(file_path)
-        assert read_link_target(link_path)? == file_path
+        assert std.sys.Fs.read_link(link_path)? == file_path
 
         let .Some(l_no_follow) = stat_entry(link_path, true, false) else {
             assert false
@@ -86,7 +86,7 @@ test "stat_entry reads regular file, directory, and symlink metadata" {
 test "list_dir_entries lists files, subdirs, and handles missing dir" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("dustblood-dir-")?
-        defer std.r#test.TempDir.close(move tmp) catch { _ => () }
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
 
         std.sys.Fs.write(tmp.join("a.txt")?, std.bytes.of_str("aaa"))?
         std.sys.Fs.create_dir(tmp.join("sub")?)?
@@ -122,7 +122,7 @@ test "canonicalize_if_absolute preserves relative and resolves absolute" {
     provide { std.sys.Host, std.os.Libc } {
         assert canonicalize_if_absolute("rel/path") == "rel/path"
         let tmp = std.r#test.TempDir.with_prefix("dustblood-canon-")?
-        defer std.r#test.TempDir.close(move tmp) catch { _ => () }
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
 
         let dot_path = "${tmp.path()}/."
         let resolved = canonicalize_if_absolute(dot_path)

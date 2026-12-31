@@ -52,12 +52,12 @@ pub struct CliOptions {
     pub filetime: Option<FileTimeKind> = .None,
 }
 
-const VERSION_TEXT: str = "dustblood 0.1.0\n"
+const VERSION_TEXT: str = "dustb 0.1.0\n"
 
 const HELP_TEXT: str = """
 Like du but more intuitive
 
-Usage: dustblood [OPTIONS] [PATH]...
+Usage: dustb [OPTIONS] [PATH]...
 
 Arguments:
   [PATH]...  Input files or directories

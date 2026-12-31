@@ -1,17 +1,21 @@
 # DustBlood Architecture (`ARCH.md`)
 
-`dustblood` is a Blood (`v0.0.28`) rewrite of `dust` (`du-dust` v1.2.8).
+`dustblood` is a Blood (`v0.0.28`) rewrite of `dust` (`du-dust` v1.2.8), exposed to users as the `dustb` CLI.
 All source files live under `src/` in `namespace dustblood` with sibling `*_tests.blood` unit test files.
 
 ## Entry Points and Commands
 
-- **Binary entry:** `dustblood.main` (`src/main.blood`)
-- **Typecheck & ownership:** `blood check`
-- **Unit tests:** `blood test` (or `blood test --release`, `blood test -k <filter>`)
-- **Lint:** `blood lint`
-- **Build binary:** `blood build dustblood.main -o target/dustblood` (dev: `--dev`)
-- **Run binary:** `blood run dustblood.main -- [ARGS...]`
-- **Differential oracle:** `python3 tests/diff_oracle.py --candidate target/dustblood`
+- **Binary entry:** `dustblood.main` (`src/main.blood`), installed globally as `dustb` (`~/.local/bin/dustb`)
+- **Task runner (`Justfile`):**
+  - `just build`: builds optimized `target/dustblood` (`blood build --release dustblood.main -o target/dustblood`)
+  - `just test`: runs unit tests (`blood test`)
+  - `just lint`: runs typecheck and lint (`blood check` and `blood lint`)
+  - `just oracle`: runs the differential oracle (`python3 tests/diff_oracle.py --phase all --candidate target/dustblood`)
+  - `just install`: builds and installs the binary to `~/.local/bin/dustb` (`install -Dm755 target/dustblood "$HOME/.local/bin/dustb"`)
+- **Direct Blood commands:**
+  - `blood test --release` or `blood test -k <filter>`
+  - `blood build --dev dustblood.main -o target/dustblood`
+  - `blood run dustblood.main -- [ARGS...]`
 
 ## Module Layout and Acyclic Dependency DAG
 
