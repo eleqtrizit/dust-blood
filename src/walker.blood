@@ -448,7 +448,7 @@ priv fn walker_stat_blksize(st: std.sys.CStat) -> u64 {
     4096u64
 }
 
-priv fn walker_entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool) -> EntryMeta {
+priv fn walker_entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool, need_inode: bool) -> EntryMeta {
     let meta = std.sys.stat_meta(st)
     let file_size = std.num.max(0i64, std.sys.stat_size(st)).to_u64()
     let size = if use_apparent_size {
@@ -460,14 +460,17 @@ priv fn walker_entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool)
     let mtime = std.sys.stat_mtime(st).sec
     let atime = std.sys.stat_atime(st).sec
     let ctime = std.sys.stat_ctime(st).sec
-    let ino = std.sys.stat_ino(st)
-    let dev = std.sys.stat_dev(st)
     let is_dir = meta.kind == std.sys.FileKind.Dir
     let is_file = meta.kind == std.sys.FileKind.File
     let is_symlink = meta.kind == std.sys.FileKind.Symlink
+    let inode_device: Option<InodeDevice> = if need_inode || !is_file || std.sys.stat_nlink(st) > 1u64 {
+        .Some(InodeDevice { ino: std.sys.stat_ino(st), dev: std.sys.stat_dev(st) })
+    } else {
+        .None
+    }
     EntryMeta {
         size,
-        inode_device: .Some(InodeDevice { ino, dev }),
+        inode_device,
         times: FileTimes { mtime, atime, ctime },
         is_dir,
         is_file,
@@ -508,7 +511,7 @@ priv fn merge_runtime_errors(mut dst: RuntimeErrors, src: RuntimeErrors) {
 }
 
 fn node_from_meta(
-    path: str,
+    move path: str,
     move children: Vec<Node>,
     meta: EntryMeta,
     depth: u64,
@@ -534,7 +537,7 @@ fn node_from_meta(
     }
 
     Node {
-        name: path.clone(),
+        name: path,
         size,
         children,
         inode_device: meta.inode_device,
@@ -562,6 +565,7 @@ fn scan_directory(
     let needs_metadata = !opts.allowed_filesystems.is_empty() || compiled.has_time_filter
     let has_ignore_dirs = !opts.ignore_directories.is_empty()
     let has_fs_limit = !opts.allowed_filesystems.is_empty()
+    let need_inode = has_fs_limit || opts.follow_links
     let progress_on = progress_is_enabled(progress)
     let stat_flags = if opts.follow_links { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
     let parent_dev = match dir_meta.inode_device {
@@ -637,7 +641,7 @@ fn scan_directory(
                 if st_res.is_err() {
                     continue
                 }
-                walker_entry_meta_from_cstat(st, opts.use_apparent_size)
+                walker_entry_meta_from_cstat(st, opts.use_apparent_size, need_inode)
             }
 
             if has_fs_limit {
@@ -684,7 +688,7 @@ fn scan_directory(
                     false
                 }
                 if is_cycle {
-                    let leaf = node_from_meta(child_path, [], meta, dir_depth + 1u64, opts, compiled)
+                    let leaf = node_from_meta(move child_path, [], meta, dir_depth + 1u64, opts, compiled)
                     files_out.push(move leaf)
                     continue
                 }
@@ -695,7 +699,7 @@ fn scan_directory(
                     meta,
                 })
             } else {
-                let file_node = node_from_meta(child_path, [], meta, dir_depth, opts, compiled)
+                let file_node = node_from_meta(move child_path, [], meta, dir_depth, opts, compiled)
                 if progress_on {
                     dir_files += 1u64
                     dir_bytes = walker_saturating_add_u64(dir_bytes, file_node.size)
@@ -796,7 +800,7 @@ fn walk_single_root_seq(
                 let _ = ancestors.pop() catch { NotFound => InodeDevice { ino: 0u64, dev: 0u64 } }
             }
             let dir_node = node_from_meta(
-                frame.dir_path,
+                move frame.dir_path,
                 move frame.children,
                 frame.meta,
                 frame.depth,
@@ -911,7 +915,7 @@ fn assemble_dir_tree(
             sub_children
         }
         let dir_node = node_from_meta(
-            res.dir_path,
+            move res.dir_path,
             move merged_children,
             res.meta,
             res.depth,
@@ -1082,7 +1086,7 @@ fn walk_single_root(
         if !root_meta.is_file {
             errors.file_not_found.insert(root_dir.clone())
         }
-        let leaf = node_from_meta(root_dir, [], root_meta, 0u64, opts, compiled)
+        let leaf = node_from_meta(root_dir.clone(), [], root_meta, 0u64, opts, compiled)
         progress_record_file(progress, leaf.size)
         return .Some(leaf)
     }
@@ -1155,31 +1159,76 @@ fn clean_inodes(move node: Node, mut inodes: Set<InodeDevice>, opts: WalkOptions
         }
     }
 
-    let sorted_children = node.children
-    sorted_children.sort_by { a, b => sort_by_inode(b, a) }
-
-    let new_children: Vec<Node> = Vec.with_capacity(sorted_children.len())
-    while !sorted_children.is_empty() {
-        let child = sorted_children.pop() catch { NotFound => break }
-        if clean_inodes(move child, mut inodes, opts) is .Some(cleaned) {
-            new_children.push(move cleaned)
-        }
+    let raw_children = node.children
+    if raw_children.is_empty() {
+        return .Some(Node {
+            name: node.name,
+            size: node.size,
+            children: raw_children,
+            inode_device: node.inode_device,
+            depth: node.depth,
+            is_dir: node.is_dir,
+            is_file: node.is_file,
+        })
     }
 
-    let actual_size = if opts.by_filetime.is_some() {
-        let best = node.size
-        for c in new_children {
-            if c.size > best {
-                best = c.size
+    let by_filetime = opts.by_filetime.is_some()
+    let actual_size = node.size
+    let new_children: Vec<Node> = Vec.with_capacity(raw_children.len())
+
+    if opts.use_apparent_size {
+        while !raw_children.is_empty() {
+            let child = raw_children.pop() catch { NotFound => break }
+            let final_child = if child.children.is_empty() {
+                child
+            } else {
+                match clean_inodes(move child, mut inodes, opts) {
+                    .Some(c) => c
+                    .None => continue
+                }
+            }
+            if by_filetime {
+                if final_child.size > actual_size {
+                    actual_size = final_child.size
+                }
+            } else {
+                actual_size = walker_saturating_add_u64(actual_size, final_child.size)
+            }
+            new_children.push(move final_child)
+        }
+    } else {
+        let to_dedup: Vec<Node> = []
+        while !raw_children.is_empty() {
+            let child = raw_children.pop() catch { NotFound => break }
+            if child.inode_device.is_none() && child.children.is_empty() {
+                if by_filetime {
+                    if child.size > actual_size {
+                        actual_size = child.size
+                    }
+                } else {
+                    actual_size = walker_saturating_add_u64(actual_size, child.size)
+                }
+                new_children.push(move child)
+            } else {
+                to_dedup.push(move child)
             }
         }
-        best
-    } else {
-        let total = node.size
-        for c in new_children {
-            total = walker_saturating_add_u64(total, c.size)
+        if to_dedup.len() > 1u64 {
+            to_dedup.sort_by { a, b => sort_by_inode(b, a) }
         }
-        total
+        while !to_dedup.is_empty() {
+            let child = to_dedup.pop() catch { NotFound => break }
+            if clean_inodes(move child, mut inodes, opts) is .Some(cleaned) {
+                if by_filetime {
+                    if cleaned.size > actual_size {
+                        actual_size = cleaned.size
+                    }
+                } else {
+                    actual_size = walker_saturating_add_u64(actual_size, cleaned.size)
+                }
+                new_children.push(move cleaned)
+            }
+        }
     }
 
     .Some(Node {

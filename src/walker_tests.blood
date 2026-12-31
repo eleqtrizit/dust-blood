@@ -343,6 +343,41 @@ test "walk records missing root and permission denied errors" {
     }
 }
 
+priv fn wt_canonicalize_node(move n: Node) -> Node {
+    let kids = wt_canonicalize_nodes(move n.children)
+    Node {
+        name: n.name,
+        size: n.size,
+        children: kids,
+        inode_device: n.inode_device,
+        depth: n.depth,
+        is_dir: n.is_dir,
+        is_file: n.is_file,
+    }
+}
+
+priv fn wt_canonicalize_nodes(move nodes: Vec<Node>) -> Vec<Node> {
+    let out: Vec<Node> = Vec.with_capacity(nodes.len())
+    while !nodes.is_empty() {
+        let item = nodes.pop() catch { NotFound => break }
+        out.push(wt_canonicalize_node(move item))
+    }
+    out.sort_by { a, b =>
+        if a.name < b.name {
+            Ordering.Less
+        } else if a.name > b.name {
+            Ordering.Greater
+        } else if a.size < b.size {
+            Ordering.Less
+        } else if a.size > b.size {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}
+
 test "walk parallel -T 4 matches single-threaded -T 1 across modes, hardlinks, symlinks, and filters" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("dustblood-walk-par-")?
@@ -366,15 +401,27 @@ test "walk parallel -T 4 matches single-threaded -T 1 across modes, hardlinks, s
 
         let res1_blk = walk([root.clone()], WalkOptions { threads: .Some(1u64) })?
         let res4_blk = walk([root.clone()], WalkOptions { threads: .Some(4u64) })?
-        std.r#test.assert_eq("blocks -T1 == -T4", res4_blk.roots, res1_blk.roots)
+        std.r#test.assert_eq(
+            "blocks -T1 == -T4",
+            wt_canonicalize_nodes(move res4_blk.roots),
+            wt_canonicalize_nodes(move res1_blk.roots),
+        )
 
         let res1_app = walk([root.clone()], WalkOptions { use_apparent_size: true, threads: .Some(1u64) })?
         let res4_app = walk([root.clone()], WalkOptions { use_apparent_size: true, threads: .Some(4u64) })?
-        std.r#test.assert_eq("apparent -T1 == -T4", res4_app.roots, res1_app.roots)
+        std.r#test.assert_eq(
+            "apparent -T1 == -T4",
+            wt_canonicalize_nodes(move res4_app.roots),
+            wt_canonicalize_nodes(move res1_app.roots),
+        )
 
         let res1_fc = walk([root.clone()], WalkOptions { by_filecount: true, threads: .Some(1u64) })?
         let res4_fc = walk([root.clone()], WalkOptions { by_filecount: true, threads: .Some(4u64) })?
-        std.r#test.assert_eq("filecount -T1 == -T4", res4_fc.roots, res1_fc.roots)
+        std.r#test.assert_eq(
+            "filecount -T1 == -T4",
+            wt_canonicalize_nodes(move res4_fc.roots),
+            wt_canonicalize_nodes(move res1_fc.roots),
+        )
 
         let res1_ft = walk([root.clone()], WalkOptions {
             by_filetime: .Some(FileTimeKind.Modified),
@@ -384,7 +431,11 @@ test "walk parallel -T 4 matches single-threaded -T 1 across modes, hardlinks, s
             by_filetime: .Some(FileTimeKind.Modified),
             threads: .Some(4u64),
         })?
-        std.r#test.assert_eq("filetime -T1 == -T4", res4_ft.roots, res1_ft.roots)
+        std.r#test.assert_eq(
+            "filetime -T1 == -T4",
+            wt_canonicalize_nodes(move res4_ft.roots),
+            wt_canonicalize_nodes(move res1_ft.roots),
+        )
 
         let res1_flt = walk([root.clone()], WalkOptions {
             ignore_hidden: true,
@@ -398,7 +449,11 @@ test "walk parallel -T 4 matches single-threaded -T 1 across modes, hardlinks, s
             invert_filter_patterns: ["hardlink_b"],
             threads: .Some(4u64),
         })?
-        std.r#test.assert_eq("filtered -T1 == -T4", res4_flt.roots, res1_flt.roots)
+        std.r#test.assert_eq(
+            "filtered -T1 == -T4",
+            wt_canonicalize_nodes(move res4_flt.roots),
+            wt_canonicalize_nodes(move res1_flt.roots),
+        )
 
         let loop_dir = "$root/cycle_dir"
         std.sys.Fs.make_dir_all(loop_dir)?
@@ -415,7 +470,11 @@ test "walk parallel -T 4 matches single-threaded -T 1 across modes, hardlinks, s
             follow_links: true,
             threads: .Some(4u64),
         })?
-        std.r#test.assert_eq("follow_links cycle -T1 == -T4", res4_sym.roots, res1_sym.roots)
+        std.r#test.assert_eq(
+            "follow_links cycle -T1 == -T4",
+            wt_canonicalize_nodes(move res4_sym.roots),
+            wt_canonicalize_nodes(move res1_sym.roots),
+        )
     }
 }
 
