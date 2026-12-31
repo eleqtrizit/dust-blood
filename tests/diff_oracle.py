@@ -19,7 +19,7 @@ from typing import Callable, Optional
 
 
 DEFAULT_REFERENCE = "/home/agustin/repos/dust-blood/dust/target/debug/dust"
-DEFAULT_CANDIDATE = "/home/agustin/repos/dust-blood/dustblood/dustblood"
+DEFAULT_CANDIDATE = "/home/agustin/repos/dust-blood/dustblood/target/dustblood"
 DUST_TESTS_DIR = Path("/home/agustin/repos/dust-blood/dust/tests")
 
 
@@ -290,6 +290,23 @@ def build_cases(fx: FixtureSuite) -> list[TestCase]:
             return format_diff("stdout", ref.stdout, cand.stdout)
         return None
 
+    def check_invalid_regex(ref: RunResult, cand: RunResult) -> Optional[str]:
+        errors: list[str] = []
+        if ref.returncode != 1 or cand.returncode != 1:
+            errors.append(
+                f"expected exit code 1: reference={ref.returncode}, candidate={cand.returncode}"
+            )
+        if ref.stdout != cand.stdout:
+            errors.append(format_diff("stdout", ref.stdout, cand.stdout))
+        for label, stderr in [("reference", ref.stderr), ("candidate", cand.stderr)]:
+            if "Ignoring bad value for regex" not in stderr:
+                errors.append(
+                    f"{label} stderr missing 'Ignoring bad value for regex': {stderr!r}"
+                )
+            if "[secret" not in stderr:
+                errors.append(f"{label} stderr missing '[secret': {stderr!r}")
+        return "\n".join(errors) if errors else None
+
     cases: list[TestCase] = [
         # =====================================================================
         # Phase 1: MVP core parity
@@ -483,6 +500,7 @@ def build_cases(fx: FixtureSuite) -> list[TestCase]:
             "p2_ignore_all_in_file_invalid_regex",
             2,
             ["-P", "-c", "-w", "80", "-I", str(fx.config_dir / "ignore_invalid.txt"), sized],
+            custom_check=check_invalid_regex,
         ),
         TestCase("p2_file_types", 2, ["-P", "-c", "-w", "80", "-s", "-t", sized]),
         TestCase(
@@ -604,6 +622,9 @@ def main() -> int:
         help="Keep the temporary fixture directory on exit for debugging",
     )
     args = parser.parse_args()
+
+    args.reference = os.path.abspath(args.reference)
+    args.candidate = os.path.abspath(args.candidate)
 
     for label, path in [("reference", args.reference), ("candidate", args.candidate)]:
         if not os.path.isfile(path) or not os.access(path, os.X_OK):
