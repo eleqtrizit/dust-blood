@@ -4,7 +4,7 @@
 
 ## Prerequisites and installation
 
-This repository requires the `blood` toolchain (`v0.0.28`) and `just`.
+This repository requires the `blood` toolchain (`v0.0.29`) and `just`.
 
 Build the release binary and install `dustb` to `~/.local/bin/dustb`:
 

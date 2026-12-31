@@ -1,6 +1,6 @@
 # DustBlood specification
 
-Specification and module contracts for `dustblood`, a Blood (`v0.0.28`) rewrite of `dust` (`du-dust` v1.2.8).
+Specification and module contracts for `dustblood`, a Blood (`v0.0.29`) rewrite of `dust` (`du-dust` v1.2.8).
 Target parity is behavioral equivalence with the Rust implementation in `dust/src/`.
 
 ## 1. CLI interface
@@ -285,7 +285,7 @@ Dependency DAG (strictly top-to-bottom, no cycles):
 
 ### 3.3 Core data types and module contracts
 
-All signatures follow Blood `v0.0.28` syntax (`pub`, bare borrow by default, `mut`/`move` explicit, `needs`/`fails` after `-> ReturnType`).
+All signatures follow Blood `v0.0.29` syntax (`pub`, bare borrow by default, `mut`/`move` explicit, `needs`/`fails` after `-> ReturnType`).
 
 #### `types.blood`
 

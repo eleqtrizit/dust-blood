@@ -742,16 +742,22 @@ fn scan_directory_with_fd(
             let meta = if opts.by_filecount
                 && !opts.follow_links
                 && !needs_metadata
+                && (opts.use_apparent_size || ent.ino != 0u64)
                 && (ent.dtype == 8u8 || ent.dtype == 10u8)
             {
+                let inode_device: Option<InodeDevice> = if opts.use_apparent_size || ent.ino == 0u64 {
+                    .None
+                } else {
+                    .Some(InodeDevice { ino: ent.ino, dev: parent_dev })
+                }
                 EntryMeta {
                     size: 0u64,
-                    inode_device: .Some(InodeDevice { ino: ent.ino, dev: parent_dev }),
+                    inode_device,
                     times: FileTimes { mtime: 0i64, atime: 0i64, ctime: 0i64 },
                     is_dir: false,
                     is_file: ent.dtype == 8u8,
                     is_symlink: ent.dtype == 10u8,
-                    is_hardlink: true,
+                    is_hardlink: !opts.use_apparent_size,
                 }
             } else {
                 let st_res = try dir.fstatat_in(dir_buf, ent.name_off, ent.name_len, mut st, stat_flags)

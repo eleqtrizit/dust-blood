@@ -38,7 +38,7 @@ tar -xzf dustb-v0.1.0-linux-x86_64.tar.gz -C ~/.local/bin
 
 ### Build from source
 
-Requires the `blood` toolchain (`v0.0.28`) and `just`. Install instructions for Blood are available at https://blood-lang.org/.
+Requires the `blood` toolchain (`v0.0.29`) and `just`. Install instructions for Blood are available at https://blood-lang.org/.
 
 ```bash
 just install

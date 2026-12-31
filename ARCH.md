@@ -1,6 +1,6 @@
 # DustBlood Architecture (`ARCH.md`)
 
-`dustblood` is a Blood (`v0.0.28`) rewrite of `dust` (`du-dust` v1.2.8), exposed to users as the `dustb` CLI.
+`dustblood` is a Blood (`v0.0.29`) rewrite of `dust` (`du-dust` v1.2.8), exposed to users as the `dustb` CLI.
 All source files live under `src/` in `namespace dustblood` with sibling `*_tests.blood` unit test files.
 
 ## Entry Points and Commands
