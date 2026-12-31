@@ -1,0 +1,43 @@
+namespace dustblood
+
+test "cmp_node orders by size then name" {
+    let a = Node {
+        name: "a",
+        size: 10u64,
+        children: [],
+        inode_device: .None,
+        depth: 0u64,
+        is_dir: false,
+        is_file: true,
+    }
+    let b = Node {
+        name: "b",
+        size: 20u64,
+        children: [],
+        inode_device: .None,
+        depth: 0u64,
+        is_dir: false,
+        is_file: true,
+    }
+    let c = Node {
+        name: "c",
+        size: 10u64,
+        children: [],
+        inode_device: .None,
+        depth: 0u64,
+        is_dir: false,
+        is_file: true,
+    }
+    assert cmp_node(a, b) == Ordering.Less
+    assert cmp_node(b, a) == Ordering.Greater
+    assert cmp_node(a, c) == Ordering.Less
+    assert cmp_node(a, a) == Ordering.Equal
+}
+
+test "cmp_display_node orders by size then name" {
+    let small = DisplayNode { size: 5u64, name: "z", children: [] }
+    let big = DisplayNode { size: 50u64, name: "a", children: [] }
+    assert cmp_display_node(small, big) == Ordering.Less
+    assert cmp_display_node(big, small) == Ordering.Greater
+    assert cmp_display_node(small, small) == Ordering.Equal
+}

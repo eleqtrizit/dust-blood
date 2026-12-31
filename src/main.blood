@@ -1,0 +1,103 @@
+namespace dustblood
+
+/// Program entry point for `dustblood`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        run_main()
+    }
+}
+
+fn write_stdout_ignoring_pipe(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let raw_args = std.os.args()
+    let action = parse_args(raw_args) catch {
+        DustError.CliUsage { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 2u8
+        }
+        other => {
+            std.sys.Stdio.eprintln(std.text.show(other))
+            return 1u8
+        }
+    }
+
+    match move action {
+        CliAction.Help { text } => {
+            write_stdout_ignoring_pipe(text)
+            0u8
+        }
+        CliAction.Version { text } => {
+            write_stdout_ignoring_pipe(text)
+            0u8
+        }
+        CliAction.Run { options } => {
+            let midnight = local_midnight_epoch()
+            let cfg = load_and_resolve(options, midnight) catch {
+                err => {
+                    std.sys.Stdio.eprintln(std.text.show(err))
+                    return 1u8
+                }
+            }
+            let dirs = simplify_dir_names(cfg.params)
+            let walked = walk(dirs, WalkOptions {
+                use_apparent_size: cfg.apparent_size,
+                by_filecount: cfg.filecount,
+                by_filetime: cfg.filetime,
+                ignore_hidden: cfg.ignore_hidden,
+                follow_links: cfg.dereference_links,
+                threads: cfg.threads,
+            }) catch {
+                err => {
+                    std.sys.Stdio.eprintln(std.text.show(err))
+                    return 1u8
+                }
+            }
+            let tree = get_biggest(move walked.roots, AggregateOptions {
+                min_size: cfg.min_size,
+                only_dir: cfg.only_dir,
+                only_file: cfg.only_file,
+                number_of_lines: cfg.number_of_lines ?? 20u64,
+                depth: cfg.depth,
+                short_paths: !cfg.full_paths,
+                by_filetime: cfg.filetime,
+            })
+            let term_w = cfg.terminal_width ?? match terminal_size() {
+                .Some(ts) => ts.width
+                .None => 80u64
+            }
+            let disp_opts = DisplayOptions {
+                short_paths: !cfg.full_paths,
+                is_reversed: !cfg.reverse,
+                colors_on: cfg.force_colors || (!cfg.no_colors && is_stdout_tty()),
+                dim: cfg.dim,
+                by_filecount: cfg.filecount,
+                by_filetime: cfg.filetime,
+                is_screen_reader: cfg.screen_reader,
+                output_format: cfg.output_format,
+                bars_on_right: cfg.bars_on_right,
+                no_bars: cfg.no_bars,
+                skip_total: cfg.skip_total,
+                terminal_width: term_w,
+                utc_offset_secs: local_utc_offset_secs(),
+                ls_colors_env: std.sys.Env.var("LS_COLORS"),
+            }
+            let out = if cfg.output_json {
+                render_json(tree, disp_opts)
+            } else {
+                render_tree(tree, disp_opts)
+            }
+            write_stdout_ignoring_pipe(out)
+            let err_text = format_errors(walked.errors, cfg.print_errors)
+            if !err_text.is_empty() {
+                std.sys.Stdio.eprintln(err_text)
+            }
+            0u8
+        }
+    }
+}

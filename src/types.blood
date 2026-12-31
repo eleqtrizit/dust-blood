@@ -1,0 +1,181 @@
+namespace dustblood
+
+/// Output size unit formatting mode.
+@derive(Copy, std.Eq, std.Show)
+pub enum OutputFormat {
+    AutoIec,
+    Si,
+    Bytes,
+    KiB,
+    MiB,
+    GiB,
+    TiB,
+    KB,
+    MB,
+    GB,
+    TB,
+}
+
+/// Which file timestamp to use for `--filetime` (`-m`).
+@derive(Copy, std.Eq, std.Show)
+pub enum FileTimeKind {
+    Accessed,
+    Changed,
+    Modified,
+}
+
+/// Comparison operator for day-based file time filters (`-M`, `-A`, `-y`).
+@derive(Copy, std.Eq, std.Show)
+pub enum TimeOp {
+    Equal,
+    LessThan,
+    GreaterThan,
+}
+
+/// Parsed day-based time filter predicate.
+@derive(Copy, std.Eq, std.Show)
+pub struct TimeFilter {
+    pub op: TimeOp,
+    pub bound_epoch: i64,
+}
+
+/// Unique file identity `(ino, dev)` for hardlink deduplication.
+@derive(Copy, std.Eq, std.Hash, std.Ord, std.Show)
+pub struct InodeDevice {
+    pub ino: u64,
+    pub dev: u64,
+}
+
+/// POSIX file timestamps in Unix epoch seconds.
+@derive(Copy, std.Eq, std.Show)
+pub struct FileTimes {
+    pub mtime: i64,
+    pub atime: i64,
+    pub ctime: i64,
+}
+
+/// Filesystem metadata extracted by `platform.stat_entry`.
+@derive(Copy, std.Eq, std.Show)
+pub struct EntryMeta {
+    pub size: u64,
+    pub inode_device: Option<InodeDevice>,
+    pub times: FileTimes,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+}
+
+/// Internal filesystem tree node produced by `walker`.
+@derive(std.Eq, std.Show)
+pub struct Node {
+    pub name: str,
+    pub size: u64,
+    pub children: Vec<Node>,
+    pub inode_device: Option<InodeDevice>,
+    pub depth: u64,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+/// Pruned display tree node produced by `aggregate` and rendered by `display`.
+@derive(std.Eq, std.Show)
+pub struct DisplayNode {
+    pub size: u64,
+    pub name: str,
+    pub children: Vec<DisplayNode>,
+}
+
+/// Non-fatal filesystem errors accumulated during directory traversal.
+pub struct RuntimeErrors {
+    pub no_permissions: Set<str>,
+    pub file_not_found: Set<str>,
+    pub unknown_error: Set<str>,
+    pub interrupted_count: u64,
+}
+
+/// Creates an empty `RuntimeErrors` accumulator.
+pub fn runtime_errors_new() -> RuntimeErrors {
+    RuntimeErrors {
+        no_permissions: Set.new(),
+        file_not_found: Set.new(),
+        unknown_error: Set.new(),
+        interrupted_count: 0u64,
+    }
+}
+
+/// Structured error type across `cli`, `config`, and `walker`.
+@derive(std.Eq, std.Show)
+pub enum DustError {
+    CliUsage { message: str },
+    InvalidRegex { pattern: str, detail: str },
+    InvalidTimeFilter { value: str },
+    Io { path: str, detail: str },
+}
+
+/// Compares two `Node`s by `(size, name, children)` ascending.
+pub fn cmp_node(a: Node, b: Node) -> Ordering {
+    if a.size < b.size {
+        return Ordering.Less
+    }
+    if a.size > b.size {
+        return Ordering.Greater
+    }
+    if a.name < b.name {
+        return Ordering.Less
+    }
+    if a.name > b.name {
+        return Ordering.Greater
+    }
+    cmp_node_lists(a.children, b.children)
+}
+
+fn cmp_node_lists(a: [Node], b: [Node]) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ord = cmp_node(a[i], b[i])
+        if ord != Ordering.Equal {
+            return ord
+        }
+    }
+    if a.len() < b.len() {
+        return Ordering.Less
+    }
+    if a.len() > b.len() {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+/// Compares two `DisplayNode`s by `(size, name, children)` ascending.
+pub fn cmp_display_node(a: DisplayNode, b: DisplayNode) -> Ordering {
+    if a.size < b.size {
+        return Ordering.Less
+    }
+    if a.size > b.size {
+        return Ordering.Greater
+    }
+    if a.name < b.name {
+        return Ordering.Less
+    }
+    if a.name > b.name {
+        return Ordering.Greater
+    }
+    cmp_display_node_lists(a.children, b.children)
+}
+
+fn cmp_display_node_lists(a: [DisplayNode], b: [DisplayNode]) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ord = cmp_display_node(a[i], b[i])
+        if ord != Ordering.Equal {
+            return ord
+        }
+    }
+    if a.len() < b.len() {
+        return Ordering.Less
+    }
+    if a.len() > b.len() {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}

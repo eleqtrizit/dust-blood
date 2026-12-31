@@ -1,0 +1,53 @@
+namespace dustblood
+
+/// Divisor and display suffix for a fixed output unit.
+@derive(std.Eq, std.Show)
+pub struct UnitSpec {
+    pub divisor: u64,
+    pub suffix: str,
+}
+
+/// Parses a case-insensitive `--output-format` value (`si`, `b`, `k`/`kib`, `kb`, etc.).
+pub fn output_format_from_str(_s: str) -> Option<OutputFormat> {
+    .None
+}
+
+/// Returns the fixed divisor and suffix for explicit unit formats, or `.None` for auto formats.
+pub fn unit_spec_for(_fmt: OutputFormat) -> Option<UnitSpec> {
+    .None
+}
+
+/// Parses a `--min-size` string such as `40000`, `10M`, `30MB`, or `20KiB` into bytes.
+pub fn parse_min_size(_input: str) -> Option<u64> {
+    .None
+}
+
+/// Formats `size` according to `fmt` (auto IEC/SI or explicit unit).
+pub fn human_readable_number(size: u64, _fmt: OutputFormat) -> str {
+    "${size}B"
+}
+
+/// Formats `n` with ASCII comma thousands separators (e.g. `12345` -> `"12,345"`).
+pub fn format_with_commas(n: u64) -> str {
+    "${n}"
+}
+
+/// Formats Unix epoch seconds adjusted by `utc_offset_secs` as `%Y-%m-%dT%H:%M:%S`.
+pub fn format_filetime_iso(_epoch_secs: i64, _utc_offset_secs: i64) -> str {
+    "1970-01-01T00:00:00"
+}
+
+/// Returns the terminal column display width of `s`.
+pub fn display_width(s: str) -> u64 {
+    std.text.str_width(s)
+}
+
+/// Truncates `s` to fit within `max_width` terminal columns, appending `".."` if truncated.
+pub fn truncate_to_width(s: str, _max_width: u64) -> str {
+    s.clone()
+}
+
+/// Returns the basename of `path` when `short_paths` is true, or the full `path` otherwise.
+pub fn printable_name(path: str, _short_paths: bool) -> str {
+    path.clone()
+}

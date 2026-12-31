@@ -1,0 +1,36 @@
+namespace dustblood
+
+/// Formatting and layout options for tree and JSON rendering.
+pub struct DisplayOptions {
+    pub short_paths: bool = true,
+    pub is_reversed: bool = true,
+    pub colors_on: bool = false,
+    pub dim: bool = false,
+    pub by_filecount: bool = false,
+    pub by_filetime: Option<FileTimeKind> = .None,
+    pub is_screen_reader: bool = false,
+    pub output_format: OutputFormat = OutputFormat.AutoIec,
+    pub bars_on_right: bool = false,
+    pub no_bars: bool = false,
+    pub skip_total: bool = false,
+    pub terminal_width: u64 = 80u64,
+    pub utc_offset_secs: i64 = 0i64,
+    pub ls_colors_env: Option<str> = .None,
+}
+
+/// Renders `root` as a formatted tree string (including bars, colors, or screen-reader layout).
+pub fn render_tree(root: DisplayNode, opts: DisplayOptions) -> str {
+    let size_str = human_readable_number(root.size, opts.output_format)
+    "${size_str} ${root.name}\n"
+}
+
+/// Renders `root` as a JSON string (`-j` / `--output-json`).
+pub fn render_json(root: DisplayNode, opts: DisplayOptions) -> str {
+    let size_str = human_readable_number(root.size, opts.output_format)
+    "{\"size\":\"${size_str}\",\"name\":\"${root.name}\",\"children\":[]}\n"
+}
+
+/// Formats accumulated `RuntimeErrors` for stderr output.
+pub fn format_errors(_errors: RuntimeErrors, _print_errors: bool) -> str {
+    ""
+}

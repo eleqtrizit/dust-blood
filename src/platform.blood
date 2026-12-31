@@ -1,0 +1,42 @@
+namespace dustblood
+
+/// Terminal dimensions in character cells.
+@derive(Copy, std.Eq, std.Show)
+pub struct TermSize {
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Queries POSIX `stat`/`lstat` metadata for `path`.
+///
+/// Uses `st_blocks * 512` (with NTFS pre-allocation cap) unless `use_apparent_size` is true.
+/// Returns `.None` when the entry cannot be stat'd.
+pub fn stat_entry(_path: str, _use_apparent_size: bool, _follow_links: bool) -> Option<EntryMeta> needs { std.os.Libc } {
+    .None
+}
+
+/// Resolves an absolute path to its canonical physical path; returns relative paths unchanged.
+pub fn canonicalize_if_absolute(path: str) -> str needs { std.os.Libc } {
+    path.clone()
+}
+
+/// Returns the terminal dimensions via `TIOCGWINSZ`, or `.None` when stdout is not a TTY.
+pub fn terminal_size() -> Option<TermSize> needs { std.os.Libc } {
+    let ws = std.os.term_winsize(1i32) catch { std.os.Errno { .. } => return .None }
+    .Some(TermSize { width: ws.cols.to_u64(), height: ws.rows.to_u64() })
+}
+
+/// Returns whether stdout (fd 1) refers to a terminal.
+pub fn is_stdout_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(1i32)
+}
+
+/// Returns the local timezone's UTC offset in seconds.
+pub fn local_utc_offset_secs() -> i64 needs { std.sys.Clock } {
+    0i64
+}
+
+/// Returns the Unix epoch timestamp of local midnight (00:00:00 today).
+pub fn local_midnight_epoch() -> i64 needs { std.sys.Clock } {
+    0i64
+}

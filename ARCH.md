@@ -1,0 +1,51 @@
+# DustBlood Architecture (`ARCH.md`)
+
+`dustblood` is a Blood (`v0.0.28`) rewrite of `dust` (`du-dust` v1.2.8).
+All source files live under `src/` in `namespace dustblood` with sibling `*_tests.blood` unit test files.
+
+## Entry Points and Commands
+
+- **Binary entry:** `dustblood.main` (`src/main.blood`)
+- **Typecheck & ownership:** `blood check`
+- **Unit tests:** `blood test` (or `blood test --release`, `blood test -k <filter>`)
+- **Lint:** `blood lint`
+- **Build binary:** `blood build dustblood.main -o target/dustblood` (dev: `--dev`)
+- **Run binary:** `blood run dustblood.main -- [ARGS...]`
+- **Differential oracle:** `python3 tests/diff_oracle.py --candidate target/dustblood`
+
+## Module Layout and Acyclic Dependency DAG
+
+```text
+Layer 0 (pure leaves, zero internal deps):
+  src/types.blood      Shared structs, enums, error types, ordering helpers
+  src/format.blood     Pure number/unit/time/width/name formatting
+
+Layer 1 (depends on Layer 0):
+  src/cli.blood        CLI argument parsing, flag validation, help/version text
+  src/platform.blood   OS/POSIX boundary (std.os.Libc: CStat/statx, TIOCGWINSZ, isatty, local time)
+
+Layer 2 (depends on Layers 0..1):
+  src/config.blood     TOML config discovery/parsing (official `toml` pkg) + CLI merge
+  src/aggregate.blood  Pure top-N max-heap selection (get_biggest) + file-type grouping (-t)
+  src/display.blood    Pure tree/bar/screen-reader/LS_COLORS/JSON string rendering
+
+Layer 3 (depends on Layers 0..2):
+  src/walker.blood     Path simplification, iterative/parallel directory walk, filtering, inode dedup
+
+Layer 4 (entry):
+  src/main.blood       Provides Host, Libc, PoolTasks; wires cli -> config -> walker -> aggregate -> display
+```
+
+## Data Flow
+
+1. `main` calls `cli.parse_args(std.os.args())` to get `CliAction` (`Help`, `Version`, or `Run { options }`).
+2. `config.load_and_resolve(cli_opts, local_midnight_epoch)` discovers/parses TOML config and merges CLI overrides into `ResolvedConfig`.
+3. `walker.simplify_dir_names` normalizes and deduplicates root paths; `walker.walk` traverses directories via `platform` (`std.os.DirFd` / `DirCursor` / `fstatat` / `statx`), applies walk-time filters, and runs `clean_inodes` hardlink deduplication.
+4. `aggregate.get_biggest` (or `aggregate.get_all_file_types` for `-t`) prunes the `Node` tree into a `DisplayNode` tree.
+5. `display.render_tree` (or `display.render_json` for `-j`) formats output to `str`, and `main` writes it to stdout via `std.sys.Stdio.write_out_no_sigpipe` (exiting 0 on `BrokenPipe`).
+
+## Phased Rollout
+
+- **Phase 1 (MVP core parity):** Core CLI flags, POSIX stat (`st_blocks * 512` with NTFS cap), iterative walk, hardlink dedup, `-d`/`-n`/`-D`/`-F`/`-z`/`--collapse`, tree/bar/reverse/screen-reader/JSON rendering, exit codes 0/1/2.
+- **Phase 2 (Extended parity):** TOML config file loading, regex filtering (`-e`/`-v`/`-I`), time filtering (`-M`/`-A`/`-y`/`-m`), file-type grouping (`-t`), `--files-from`/`--files0-from`, `LS_COLORS`.
+- **Phase 3 (Concurrency & extras):** Parallel walking (`-T` with `std.tasks.PoolTasks`), stderr progress spinner (`-P`), Ctrl-C handling, Linux `--shared-blocks` (FIEMAP), `-S` deprecation warning.

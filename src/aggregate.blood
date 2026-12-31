@@ -1,0 +1,32 @@
+namespace dustblood
+
+/// Controls top-N selection, depth pruning, and filtering during tree aggregation.
+pub struct AggregateOptions {
+    pub min_size: Option<u64> = .None,
+    pub only_dir: bool = false,
+    pub only_file: bool = false,
+    pub number_of_lines: u64 = 20u64,
+    pub depth: u64 = std.u64.MAX,
+    pub using_a_filter: bool = false,
+    pub short_paths: bool = true,
+    pub by_filetime: Option<FileTimeKind> = .None,
+    pub keep_collapsed: Set<str> = Set.new(),
+}
+
+/// Selects up to `opts.number_of_lines` largest nodes from `top_level_nodes` and builds a `DisplayNode` tree.
+pub fn get_biggest(move _top_level_nodes: Vec<Node>, _opts: AggregateOptions) -> DisplayNode {
+    DisplayNode {
+        size: 0u64,
+        name: "(total)",
+        children: [],
+    }
+}
+
+/// Groups all files under `top_level_nodes` by file extension (`-t` / `--file-types`).
+pub fn get_all_file_types(_top_level_nodes: [Node], _limit: u64, _by_filetime: Option<FileTimeKind>) -> DisplayNode {
+    DisplayNode {
+        size: 0u64,
+        name: "(total)",
+        children: [],
+    }
+}

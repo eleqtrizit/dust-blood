@@ -1,0 +1,60 @@
+namespace dustblood
+
+/// Input path list source from `--files-from` or `--files0-from`.
+@derive(std.Eq, std.Show)
+pub struct PathListSource {
+    pub path: str,
+    pub nul_delimited: bool,
+}
+
+/// Fully resolved runtime configuration after merging TOML config and CLI options.
+pub struct ResolvedConfig {
+    pub depth: u64 = std.u64.MAX,
+    pub threads: Option<u64> = .None,
+    pub number_of_lines: Option<u64> = .None,
+    pub full_paths: bool = false,
+    pub ignore_directory: Vec<str> = [],
+    pub ignore_all_in_file: Option<str> = .None,
+    pub dereference_links: bool = false,
+    pub limit_filesystem: bool = false,
+    pub apparent_size: bool = false,
+    pub shared_blocks: bool = false,
+    pub reverse: bool = false,
+    pub no_colors: bool = false,
+    pub force_colors: bool = false,
+    pub dim: bool = false,
+    pub no_bars: bool = false,
+    pub bars_on_right: bool = false,
+    pub min_size: Option<u64> = .None,
+    pub screen_reader: bool = false,
+    pub skip_total: bool = false,
+    pub filecount: bool = false,
+    pub ignore_hidden: bool = false,
+    pub invert_filter: Vec<str> = [],
+    pub filter: Vec<str> = [],
+    pub file_types: bool = false,
+    pub terminal_width: Option<u64> = .None,
+    pub no_progress: bool = false,
+    pub print_errors: bool = false,
+    pub only_dir: bool = false,
+    pub only_file: bool = false,
+    pub output_format: OutputFormat = OutputFormat.AutoIec,
+    pub output_json: bool = false,
+    pub mtime: Option<TimeFilter> = .None,
+    pub atime: Option<TimeFilter> = .None,
+    pub ctime: Option<TimeFilter> = .None,
+    pub path_list: Option<PathListSource> = .None,
+    pub collapse: Vec<str> = [],
+    pub filetime: Option<FileTimeKind> = .None,
+    pub params: Vec<str> = [],
+    pub warnings: Vec<str> = [],
+}
+
+/// Discovers and parses TOML config, then merges it with `cli_opts`.
+///
+/// Fails with `DustError.InvalidTimeFilter` on malformed `-M`/`-A`/`-y` values.
+pub fn load_and_resolve(_cli_opts: CliOptions, _local_midnight_epoch: i64) -> ResolvedConfig needs { std.sys.Fs, std.sys.Env } fails { DustError } {
+    ResolvedConfig {
+        params: ["."],
+    }
+}

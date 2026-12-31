@@ -1,0 +1,50 @@
+namespace dustblood
+
+/// Traversal, sizing, and walk-time filter options.
+pub struct WalkOptions {
+    pub ignore_directories: Set<str> = Set.new(),
+    pub filter_patterns: Vec<str> = [],
+    pub invert_filter_patterns: Vec<str> = [],
+    pub allowed_filesystems: Set<u64> = Set.new(),
+    pub mtime: Option<TimeFilter> = .None,
+    pub atime: Option<TimeFilter> = .None,
+    pub ctime: Option<TimeFilter> = .None,
+    pub use_apparent_size: bool = false,
+    pub by_filecount: bool = false,
+    pub by_filetime: Option<FileTimeKind> = .None,
+    pub ignore_hidden: bool = false,
+    pub follow_links: bool = false,
+    pub threads: Option<u64> = .None,
+}
+
+/// Result of walking one or more root paths.
+pub struct WalkResult {
+    pub roots: Vec<Node>,
+    pub errors: RuntimeErrors,
+}
+
+/// Normalizes a path by collapsing duplicate separators, interior `.` segments, and trailing separators.
+pub fn normalize_path(path: str) -> str {
+    std.path.normalize(path)
+}
+
+/// Normalizes, deduplicates, and removes descendant paths covered by an ancestor in `dirs`.
+pub fn simplify_dir_names(dirs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in dirs {
+        if !d.is_empty() {
+            out.push(normalize_path(d))
+        }
+    }
+    out
+}
+
+/// Traverses `dirs`, applying walk-time filters and bottom-up hardlink deduplication.
+///
+/// Fails with `DustError.InvalidRegex` if any filter pattern fails to compile.
+pub fn walk(_dirs: [str], _opts: WalkOptions) -> WalkResult needs { std.sys.Fs, std.os.Libc } fails { DustError } {
+    WalkResult {
+        roots: [],
+        errors: runtime_errors_new(),
+    }
+}

@@ -1,0 +1,13 @@
+/.blood/
+/target/
+/dustblood
+*.o
+*.a
+*.so
+*.dylib
+*.wasm
+*.ll
+*.bc
+__pycache__/
+*.pyc
+.pytest_cache/

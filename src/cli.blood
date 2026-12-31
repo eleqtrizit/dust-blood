@@ -1,0 +1,66 @@
+namespace dustblood
+
+/// High-level result of parsing command-line arguments.
+pub enum CliAction {
+    Run { options: CliOptions },
+    Help { text: str },
+    Version { text: str },
+}
+
+/// Raw parsed command-line options before config-file merging.
+pub struct CliOptions {
+    pub depth: Option<u64> = .None,
+    pub threads: Option<u64> = .None,
+    pub config: Option<str> = .None,
+    pub number_of_lines: Option<u64> = .None,
+    pub full_paths: bool = false,
+    pub ignore_directory: Option<Vec<str>> = .None,
+    pub ignore_all_in_file: Option<str> = .None,
+    pub dereference_links: bool = false,
+    pub limit_filesystem: bool = false,
+    pub apparent_size: bool = false,
+    pub shared_blocks: bool = false,
+    pub reverse: bool = false,
+    pub no_colors: bool = false,
+    pub force_colors: bool = false,
+    pub dim: bool = false,
+    pub no_percent_bars: bool = false,
+    pub bars_on_right: bool = false,
+    pub min_size: Option<str> = .None,
+    pub screen_reader: bool = false,
+    pub skip_total: bool = false,
+    pub filecount: bool = false,
+    pub ignore_hidden: bool = false,
+    pub invert_filter: Option<Vec<str>> = .None,
+    pub filter: Option<Vec<str>> = .None,
+    pub file_types: bool = false,
+    pub terminal_width: Option<u64> = .None,
+    pub no_progress: bool = false,
+    pub print_errors: bool = false,
+    pub only_dir: bool = false,
+    pub only_file: bool = false,
+    pub output_format: Option<OutputFormat> = .None,
+    pub stack_size: Option<u64> = .None,
+    pub params: Option<Vec<str>> = .None,
+    pub output_json: bool = false,
+    pub mtime: Option<str> = .None,
+    pub atime: Option<str> = .None,
+    pub ctime: Option<str> = .None,
+    pub files0_from: Option<str> = .None,
+    pub files_from: Option<str> = .None,
+    pub collapse: Option<Vec<str>> = .None,
+    pub filetime: Option<FileTimeKind> = .None,
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliAction`.
+///
+/// Fails with `DustError.CliUsage` on unknown flags, missing values, or flag conflicts.
+pub fn parse_args(args: [str]) -> CliAction fails { DustError } {
+    if args.len() > 0u64 && (args[0] == "-h" || args[0] == "--help") {
+        return CliAction.Help { text: "Usage: dustblood [OPTIONS] [PATH]...\n" }
+    }
+    if args.len() > 0u64 && (args[0] == "-V" || args[0] == "--version") {
+        return CliAction.Version { text: "dustblood 0.1.0\n" }
+    }
+    CliAction.Run { options: CliOptions {} }
+}

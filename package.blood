@@ -1,0 +1,7 @@
+Package {
+    name: "dustblood"
+    version: "0.1.0"
+    entry: "dustblood.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "toml", source: .Blood }]
+}
