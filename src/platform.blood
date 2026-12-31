@@ -111,6 +111,7 @@ fn entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool) -> EntryMet
     let is_dir = meta.kind == std.sys.FileKind.Dir
     let is_file = meta.kind == std.sys.FileKind.File
     let is_symlink = meta.kind == std.sys.FileKind.Symlink
+    let is_hardlink = !is_dir && std.sys.stat_nlink(st) > 1u64
     EntryMeta {
         size,
         inode_device: .Some(InodeDevice { ino, dev }),
@@ -118,6 +119,7 @@ fn entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool) -> EntryMet
         is_dir,
         is_file,
         is_symlink,
+        is_hardlink,
     }
 }
 

@@ -63,6 +63,7 @@ pub struct EntryMeta {
     pub is_dir: bool,
     pub is_file: bool,
     pub is_symlink: bool,
+    pub is_hardlink: bool = false,
 }
 
 /// Internal filesystem tree node produced by `walker`.
@@ -75,6 +76,7 @@ pub struct Node {
     pub depth: u64,
     pub is_dir: bool,
     pub is_file: bool,
+    pub subtree_has_hardlink: bool = false,
 }
 
 /// Pruned display tree node produced by `aggregate` and rendered by `display`.

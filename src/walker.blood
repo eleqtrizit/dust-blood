@@ -464,7 +464,8 @@ priv fn walker_entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool,
     let is_dir = meta.kind == std.sys.FileKind.Dir
     let is_file = meta.kind == std.sys.FileKind.File
     let is_symlink = meta.kind == std.sys.FileKind.Symlink
-    let inode_device: Option<InodeDevice> = if need_inode || !is_file || std.sys.stat_nlink(st) > 1u64 {
+    let is_hardlink = !is_dir && std.sys.stat_nlink(st) > 1u64
+    let inode_device: Option<InodeDevice> = if need_inode || !is_file || is_hardlink {
         .Some(InodeDevice { ino: std.sys.stat_ino(st), dev: std.sys.stat_dev(st) })
     } else {
         .None
@@ -476,6 +477,7 @@ priv fn walker_entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool,
         is_dir,
         is_file,
         is_symlink,
+        is_hardlink,
     }
 }
 
@@ -545,7 +547,28 @@ fn node_from_meta(
         depth,
         is_dir: meta.is_dir,
         is_file: meta.is_file,
+        subtree_has_hardlink: meta.is_hardlink,
     }
+}
+
+priv fn rollup_dir_node(mut node: Node, by_filetime: bool) {
+    let actual_size = node.size
+    let has_hl = false
+    for i in 0..node.children.len() {
+        let child_size = node.children[i].size
+        if by_filetime {
+            if child_size > actual_size {
+                actual_size = child_size
+            }
+        } else {
+            actual_size = walker_saturating_add_u64(actual_size, child_size)
+        }
+        if node.children[i].subtree_has_hardlink {
+            has_hl = true
+        }
+    }
+    node.size = actual_size
+    node.subtree_has_hardlink = has_hl
 }
 
 priv fn close_opt_dir_fd(move fd_opt: Option<std.os.DirFd>) needs { std.os.Libc } {
@@ -669,6 +692,7 @@ fn scan_directory_with_fd(
                     is_dir: false,
                     is_file: ent.dtype == 8u8,
                     is_symlink: ent.dtype == 10u8,
+                    is_hardlink: true,
                 }
             } else {
                 let st_res = try dir.fstatat_in(dir_buf, ent.name_off, ent.name_len, mut st, stat_flags)
@@ -780,7 +804,9 @@ fn walk_single_root_seq(
     compiled: CompiledFilters,
     mut errors: RuntimeErrors,
     progress: ProgressState,
+    rollup_in_walk: bool,
 ) -> Option<Node> needs { std.os.Libc } {
+    let by_filetime = opts.by_filetime.is_some()
     let dir_buf = std.bytes.Bytes.with_capacity(WALKER_DIR_BUF_CAP)
     let eintr_counter = std.sync.Atomic.new(errors.interrupted_count)
     let ancestors: Vec<InodeDevice> = []
@@ -853,6 +879,9 @@ fn walk_single_root_seq(
                 opts,
                 compiled,
             )
+            if rollup_in_walk {
+                rollup_dir_node(mut dir_node, by_filetime)
+            }
             if stack.is_empty() {
                 finished_root = .Some(dir_node)
                 break
@@ -934,7 +963,9 @@ fn assemble_dir_tree(
     total_dirs: u64,
     opts: WalkOptions,
     compiled: CompiledFilters,
+    rollup_in_walk: bool,
 ) -> Option<Node> {
+    let by_filetime = opts.by_filetime.is_some()
     let flat: Vec<DirResult> = Vec.with_capacity(total_dirs)
     while !batches.is_empty() {
         let batch = batches.pop() catch { NotFound => break }
@@ -988,6 +1019,9 @@ fn assemble_dir_tree(
             opts,
             compiled,
         )
+        if rollup_in_walk {
+            rollup_dir_node(mut dir_node, by_filetime)
+        }
         match res.parent_id {
             .Some(pid) => children_by_dir[pid].push(move dir_node)
             .None => finished_root = .Some(dir_node)
@@ -1004,6 +1038,7 @@ fn walk_single_root_par(
     mut errors: RuntimeErrors,
     num_workers: u64,
     progress: ProgressState,
+    rollup_in_walk: bool,
 ) -> Option<Node> needs { std.os.Libc, std.tasks.Tasks } {
     let work_ch: std.sync.Channel<DirJob> = std.sync.Channel.new(0u64)
     let in_flight = std.sync.Atomic.new(1u64)
@@ -1196,7 +1231,7 @@ fn walk_single_root_par(
     let worker_errors = std.sync.Mutex.into_inner(move errors_mutex)
     merge_runtime_errors(mut errors, worker_errors)
 
-    assemble_dir_tree(move batches, total_dirs, opts, compiled)
+    assemble_dir_tree(move batches, total_dirs, opts, compiled, rollup_in_walk)
 }
 
 fn effective_worker_count(threads: Option<u64>) -> u64 needs { std.os.Libc } {
@@ -1214,6 +1249,7 @@ fn walk_single_root(
     mut errors: RuntimeErrors,
     num_workers: u64,
     progress: ProgressState,
+    rollup_in_walk: bool,
 ) -> Option<Node> needs { std.os.Libc, std.tasks.Tasks } {
     let root_is_symlink = is_symlink_path(root_dir)
     let root_meta_opt = stat_entry(root_dir, opts.use_apparent_size, root_is_symlink)
@@ -1239,6 +1275,7 @@ fn walk_single_root(
             compiled,
             mut errors,
             progress,
+            rollup_in_walk,
         )
     }
 
@@ -1250,6 +1287,7 @@ fn walk_single_root(
         mut errors,
         num_workers,
         progress,
+        rollup_in_walk,
     )
 }
 
@@ -1382,6 +1420,76 @@ fn clean_inodes(move node: Node, mut inodes: Set<InodeDevice>, opts: WalkOptions
     })
 }
 
+fn clean_inodes_hardlinks_only(move node: Node, mut inodes: Set<InodeDevice>) -> Option<Node> {
+    if !node.is_dir {
+        if node.inode_device is .Some(id) {
+            if !inodes.insert(id) {
+                return .None
+            }
+        }
+        return .Some(node)
+    }
+
+    if !node.subtree_has_hardlink {
+        return .Some(node)
+    }
+
+    let raw_children = node.children
+    if raw_children.is_empty() {
+        return .Some(Node {
+            name: node.name,
+            size: node.size,
+            children: raw_children,
+            inode_device: node.inode_device,
+            depth: node.depth,
+            is_dir: node.is_dir,
+            is_file: node.is_file,
+            subtree_has_hardlink: node.subtree_has_hardlink,
+        })
+    }
+
+    let new_children: Vec<Node> = Vec.with_capacity(raw_children.len())
+    let to_dedup: Vec<Node> = []
+    while !raw_children.is_empty() {
+        let child = raw_children.pop() catch { NotFound => break }
+        if child.subtree_has_hardlink {
+            to_dedup.push(move child)
+        } else {
+            new_children.push(move child)
+        }
+    }
+    if to_dedup.len() > 1u64 {
+        to_dedup.sort_by { a, b => sort_by_inode(b, a) }
+    }
+    let removed: u64 = 0u64
+    while !to_dedup.is_empty() {
+        let child = to_dedup.pop() catch { NotFound => break }
+        let old_size = child.size
+        match clean_inodes_hardlinks_only(move child, mut inodes) {
+            .Some(cleaned) => {
+                if old_size > cleaned.size {
+                    removed = walker_saturating_add_u64(removed, old_size - cleaned.size)
+                }
+                new_children.push(move cleaned)
+            }
+            .None => {
+                removed = walker_saturating_add_u64(removed, old_size)
+            }
+        }
+    }
+    let actual_size = if node.size >= removed { node.size - removed } else { 0u64 }
+    .Some(Node {
+        name: node.name,
+        size: actual_size,
+        children: new_children,
+        inode_device: node.inode_device,
+        depth: node.depth,
+        is_dir: node.is_dir,
+        is_file: node.is_file,
+        subtree_has_hardlink: node.subtree_has_hardlink,
+    })
+}
+
 /// Traverses `dirs` with live `ProgressState` updates, applying walk-time filters and bottom-up
 /// hardlink deduplication.
 ///
@@ -1398,13 +1506,23 @@ pub fn walk_with_progress(
     let inodes: Set<InodeDevice> = Set.new()
     let roots: Vec<Node> = []
     let num_workers = effective_worker_count(opts.threads)
+    let single_root_no_follow = dirs.len() == 1u64 && !opts.follow_links && opts.by_filetime.is_none()
+    let rollup_in_walk = opts.use_apparent_size || single_root_no_follow
 
     for i in 0..dirs.len() {
         let d = dirs[i]
         progress_reset_root(progress, i)
-        if walk_single_root(d, opts, compiled, mut errors, num_workers, progress) is .Some(raw_root) {
+        if walk_single_root(d, opts, compiled, mut errors, num_workers, progress, rollup_in_walk) is .Some(raw_root) {
             progress_set_preparing(progress)
-            if clean_inodes(move raw_root, mut inodes, opts) is .Some(cleaned) {
+            if opts.use_apparent_size {
+                roots.push(move raw_root)
+            } else if single_root_no_follow {
+                if !raw_root.subtree_has_hardlink {
+                    roots.push(move raw_root)
+                } else if clean_inodes_hardlinks_only(move raw_root, mut inodes) is .Some(cleaned) {
+                    roots.push(move cleaned)
+                }
+            } else if clean_inodes(move raw_root, mut inodes, opts) is .Some(cleaned) {
                 roots.push(move cleaned)
             }
         }
