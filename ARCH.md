@@ -11,7 +11,8 @@ All source files live under `src/` in `namespace dustblood` with sibling `*_test
   - `just test`: runs unit tests (`blood test`)
   - `just lint`: runs typecheck and lint (`blood check` and `blood lint`)
   - `just oracle`: runs the differential oracle (`python3 tests/diff_oracle.py --phase all --candidate target/dustblood`)
-  - `just install`: builds and installs the binary to `~/.local/bin/dustb` (`install -Dm755 target/dustblood "$HOME/.local/bin/dustb"`)
+  - `just install`: builds and installs the binary to `~/.local/bin/dustb` (`mkdir -p "$HOME/.local/bin" && install -m755 target/dustblood "$HOME/.local/bin/dustb"`)
+  - `just binary [tag]`: builds, packages (`target/dist/dustb-<tag>-<os>-<arch>.tar.gz` + `.sha256`), and uploads the current OS/arch binary to GitHub Releases via `gh` (defaults `tag` to `v<version>` from `package.blood`)
 - **Direct Blood commands:**
   - `blood test --release` or `blood test -k <filter>`
   - `blood build --dev dustblood.main -o target/dustblood`

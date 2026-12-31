@@ -24,6 +24,7 @@ dustb --version
 
 - `just build`: compile the optimized release binary to `target/dustblood`.
 - `just install`: build and install the binary to `~/.local/bin/dustb`.
+- `just binary [tag]`: build, package (`target/dist/dustb-<tag>-<os>-<arch>.tar.gz` + `.sha256`), and upload the binary for the current OS and architecture to GitHub Releases via `gh` (defaults `tag` to `v<version>` from `package.blood`).
 - `just lint`: run `blood check` and `blood lint` across all Blood sources.
 - `just test`: run all unit tests with `blood test`.
 - `just oracle`: build `target/dustblood` and run the differential oracle (`python3 tests/diff_oracle.py --phase all --candidate target/dustblood`) against `dust`.

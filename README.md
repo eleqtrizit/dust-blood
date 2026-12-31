@@ -28,6 +28,16 @@ See `DECISIONS.md` for full design rationale, per-optimization measurements, and
 
 ## Install
 
+### Prebuilt binaries
+
+Download a release archive (`dustb-<tag>-<os>-<arch>.tar.gz`) and its `.sha256` checksum from [GitHub Releases](https://github.com/eleqtrizit/dust-blood/releases), then extract `dustb` onto your `PATH`:
+
+```bash
+tar -xzf dustb-v0.1.0-linux-x86_64.tar.gz -C ~/.local/bin
+```
+
+### Build from source
+
 Requires the `blood` toolchain (`v0.0.28`) and `just`. Install instructions for Blood are available at https://blood-lang.org/.
 
 ```bash
@@ -39,6 +49,16 @@ This builds the release binary and installs it to `~/.local/bin/dustb`. Verify t
 ```bash
 which dustb
 dustb --version
+```
+
+### Publish a release binary
+
+To build, package, and upload a `dustb` archive and `.sha256` checksum for the current OS and architecture to GitHub Releases (requires `gh`):
+
+```bash
+just binary
+# or specify an explicit tag:
+just binary v0.1.0
 ```
 
 ## Usage
