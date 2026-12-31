@@ -105,3 +105,53 @@ Parallel wall time is bounded by two factors:
 - Overlap or parallelize post-walk tree assembly and directory/hardlink `clean_inodes` deduplication to close the 23.5 ms gap between default and apparent-size modes.
 - Reduce allocations and sorting work inside `clean_inodes` for directories and multi-link files.
 - In `-f` (filecount) mode without `-L` or metadata filters, synthesize `(ino, parent_dev)` from `getdents64` directory entries and cached parent `st_dev` to avoid per-file `fstatat` syscalls.
+
+## Round 2: Logic optimizations (`482029a` to `573f601`)
+
+Round 2 eliminated post-walk full-tree passes, deferred string allocation past `fstatat`, folded unshowable single-link leaf files during scanning, and replaced eager arena copying with lazy expansion. Every commit passed `just lint`, `just test` (94/94), `just build`, `just oracle` (69/69), and exact byte-total parity on `/usr/share`.
+
+### Round 2 optimization log
+
+Each optimization was benchmarked against its immediate predecessor on `/usr/share` (1 warmup + 5 interleaved runs, median ms).
+
+| Opt | Commit / Status | Default (`-P`) | Apparent (`-P -s`) | Single-thread (`-P -T 1`) | Only-dir (`-P -D`) |
+|---|---|---:|---:|---:|---:|
+| 6 | `397709e` (kept) | 199.8 -> 150.5 (-24.7%) | 174.9 -> 154.9 (-11.4%) | 916.2 -> 864.0 (-5.7%) | N/A |
+| 7 | `9f6197e` (kept) | 105.9 -> 81.9 (-22.7%) | 101.5 -> 67.3 (-33.7%) | 871.0 -> 829.8 (-4.7%) | 114.6 -> 51.9 (-54.7%) |
+| 8 | `573f601` (kept) | 94.2 -> 80.4 (-14.7%) | 80.8 -> 69.5 (-14.0%) | 817.8 -> 816.7 (-0.1%) | 55.0 -> 52.1 (-5.1%) |
+
+#### Opt 6: Track `subtree_has_hardlink`, roll up sizes in walk, and skip `clean_inodes` on clean subtrees (`397709e`, kept)
+
+- Files: `src/types.blood`, `src/platform.blood`, `src/walker.blood`
+- Change: Added `is_hardlink` to `EntryMeta` and `subtree_has_hardlink` to `Node`. Rolled up directory sizes bottom-up during `assemble_dir_tree` and `walk_single_root_seq` in apparent-size mode and single-root non-follow walks without `-m`. Skipped `clean_inodes` completely in apparent-size mode and when `!root.subtree_has_hardlink`; otherwise ran `clean_inodes_hardlinks_only` to prune clean subtrees and skip directory inode hashing. Kept full `clean_inodes` for multi-root walks and `-L`.
+- Result: Cut default mode by 24.7%, apparent-size mode by 11.4%, and single-threaded mode by 5.7%.
+
+#### Opt 7: Defer path decoding after `fstatat` and fold unshowable single-link files (`9f6197e`, kept)
+
+- Files: `src/walker.blood`, `src/main.blood`
+- Change: Deferred `decode_utf8_lossy` and `join_child_path` until after `fstatat_in` when no `-X` ignore-directory filter is active. Added optional `WalkOptions` hints (`prune_only_dir` and `max_kept_files_per_dir`) set by `main.blood` when `-t`, `-F`, and `-m` are inactive. Under `-D` (at `depth > 0`), folded every `st_nlink == 1` file straight into the parent directory without allocating strings or `Node`. Under normal mode, maintained a reusable per-worker top-K min-heap of `st_nlink == 1` file sizes per directory and folded strictly smaller files (`size < kth_min`) before decoding names or allocating `Node`s.
+- Result: Cut default mode by 22.7%, apparent-size mode by 33.7%, single-threaded mode by 4.7%, and `-D` mode by 54.7%, with zero-byte stdout diff against `dust 1.2.8` on `/usr/share`.
+
+#### Opt 8: Lazy `LazyNode` expansion in `aggregate.get_biggest` (`573f601`, kept)
+
+- Files: `src/aggregate.blood`
+- Change: Replaced eager recursive `insert_into_arena` copying of the entire `Node` tree with `LazyNode` expansion inside `always_add_children`, materializing only direct children of the root and popped heap nodes (~20 to 30 directories).
+- Result: Cut default mode by 14.7%, apparent-size mode by 14.0%, `-D` mode by 5.1%, and single-threaded mode by 0.1%.
+
+### Round 2 final benchmark: `dust 1.2.8` vs `dustb 0.1.0`
+
+Measured at `573f601` (`~/.local/bin/dustb`) against release `dust 1.2.8` on `/usr/share` (1 warmup + 5 interleaved runs).
+
+| Case | `dust 1.2.8` median (min..max) ms | `dustb 0.1.0` median (min..max) ms | `dustb` vs `dust` | Byte parity (`-j -d 0 -o b`) |
+|---|---:|---:|---:|---|
+| `-P /usr/share` | 154.7 (150.7..156.7) | 72.2 (71.5..74.0) | 53.3% faster (2.14x) | `4956770304B` match |
+| `-P -s /usr/share` | 136.3 (126.8..142.8) | 64.4 (64.2..66.0) | 52.7% faster (2.12x) | `4317814158B` match |
+| `-P -T 1 /usr/share` | 1035.4 (1028.4..1037.9) | 767.0 (759.6..775.0) | 25.9% faster (1.35x) | `4956770304B` match |
+| `-P -D /usr/share` | 152.1 (145.1..161.4) | 46.0 (45.3..46.1) | 69.7% faster (3.30x) | `4956770304B` match |
+
+### Round 2 named limiter
+
+With post-walk tree copying, clean-subtree deduplication, and unshowable leaf allocations removed, wall time is now bounded by:
+
+1. Kernel VFS metadata syscalls (`openat`, `getdents64`, `fstatat`) across ~200k entries, scaling 10.6x on 32 cores (767.0 ms single-threaded vs 72.2 ms parallel, and 46.0 ms under `-D`).
+2. Residual `assemble_dir_tree` sorting and top-K kept-file merging (~26 ms gap between `-P` at 72.2 ms and `-P -D` at 46.0 ms, where `-D` keeps zero `st_nlink == 1` files below depth 0).
