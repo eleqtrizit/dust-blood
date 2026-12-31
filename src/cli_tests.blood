@@ -1,0 +1,264 @@
+namespace dustblood
+
+fn assert_cli_err(args: [str]) {
+    let res = try parse_args(args)
+    match res {
+        .Err(DustError.CliUsage { .. }) => ()
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+}
+
+fn unwrap_run(args: [str]) -> CliOptions {
+    let res = try parse_args(args)
+    match move res {
+        .Ok(CliAction.Run { options }) => options
+        .Ok(_) => {
+            assert false
+            CliOptions {}
+        }
+        .Err(_) => {
+            assert false
+            CliOptions {}
+        }
+    }
+}
+
+test "cli empty args returns defaults" {
+    let opts = unwrap_run([])
+    assert opts.depth == .None
+    assert opts.threads == .None
+    assert opts.number_of_lines == .None
+    assert !opts.full_paths
+    assert !opts.reverse
+    assert !opts.apparent_size
+    assert !opts.output_json
+    assert opts.params.is_none()
+}
+
+test "cli help and version flags" {
+    let h1 = try parse_args(["-h"])
+    assert h1 is .Ok(CliAction.Help { .. })
+    if h1 is .Ok(CliAction.Help { text }) {
+        assert text.contains("Usage: dustblood")
+    }
+
+    let h2 = try parse_args(["--reverse", "--help"])
+    assert h2 is .Ok(CliAction.Help { .. })
+
+    let v1 = try parse_args(["-V"])
+    assert v1 is .Ok(CliAction.Version { .. })
+    if v1 is .Ok(CliAction.Version { text }) {
+        assert text.contains("dustblood 0.1.0")
+    }
+
+    let v2 = try parse_args(["--version"])
+    assert v2 is .Ok(CliAction.Version { .. })
+}
+
+test "cli clustered short flags and attached values" {
+    let opts = unwrap_run(["-rsfipLxbcBP", "-d2", "-n15", "-T4", "-w120", "-S4096"])
+    assert opts.reverse
+    assert opts.apparent_size
+    assert opts.filecount
+    assert opts.ignore_hidden
+    assert opts.full_paths
+    assert opts.dereference_links
+    assert opts.limit_filesystem
+    assert opts.no_percent_bars
+    assert opts.no_colors
+    assert opts.bars_on_right
+    assert opts.no_progress
+    assert opts.depth == .Some(2u64)
+    assert opts.number_of_lines == .Some(15u64)
+    assert opts.threads == .Some(4u64)
+    assert opts.terminal_width == .Some(120u64)
+    assert opts.stack_size == .Some(4096u64)
+}
+
+test "cli long flags with space and equals syntax" {
+    let opts = unwrap_run([
+        "--depth=4",
+        "--threads", "8",
+        "--config=/etc/dust.toml",
+        "--number-of-lines=25",
+        "--full-paths",
+        "--ignore-all-in-file", "/tmp/ignore.txt",
+        "--dereference-links",
+        "--limit-filesystem",
+        "--apparent-size",
+        "--shared-blocks",
+        "--reverse",
+        "--force-colors",
+        "--dim",
+        "--no-percent-bars",
+        "--bars-on-right",
+        "--min-size=10MiB",
+        "--screen-reader",
+        "--skip-total",
+        "--filecount",
+        "--ignore-hidden",
+        "--terminal-width=100",
+        "--no-progress",
+        "--print-errors",
+        "--only-dir",
+        "--output-json",
+        "--files-from=-",
+    ])
+    assert opts.depth == .Some(4u64)
+    assert opts.threads == .Some(8u64)
+    assert opts.config == .Some("/etc/dust.toml")
+    assert opts.number_of_lines == .Some(25u64)
+    assert opts.full_paths
+    assert opts.ignore_all_in_file == .Some("/tmp/ignore.txt")
+    assert opts.dereference_links
+    assert opts.limit_filesystem
+    assert opts.apparent_size
+    assert opts.shared_blocks
+    assert opts.reverse
+    assert opts.force_colors
+    assert opts.dim
+    assert opts.no_percent_bars
+    assert opts.bars_on_right
+    assert opts.min_size == .Some("10MiB")
+    assert opts.screen_reader
+    assert opts.skip_total
+    assert opts.filecount
+    assert opts.ignore_hidden
+    assert opts.terminal_width == .Some(100u64)
+    assert opts.no_progress
+    assert opts.print_errors
+    assert opts.only_dir
+    assert opts.output_json
+    assert opts.files_from == .Some("-")
+}
+
+test "cli repeatable flags preserve order" {
+    let opts = unwrap_run([
+        "-X", "target",
+        "-Xnode_modules",
+        "--ignore-directory=.git",
+        "-e", "foo",
+        "--filter=bar",
+        "--collapse", "vendor",
+        "--collapse=dist",
+    ])
+    let .Some(ign) = opts.ignore_directory else {
+        assert false
+        return
+    }
+    assert ign.len() == 3u64
+    assert ign[0] == "target"
+    assert ign[1] == "node_modules"
+    assert ign[2] == ".git"
+
+    let .Some(flt) = opts.filter else {
+        assert false
+        return
+    }
+    assert flt.len() == 2u64
+    assert flt[0] == "foo"
+    assert flt[1] == "bar"
+
+    let .Some(col) = opts.collapse else {
+        assert false
+        return
+    }
+    assert col.len() == 2u64
+    assert col[0] == "vendor"
+    assert col[1] == "dist"
+}
+
+test "cli invert filter repeatable" {
+    let opts = unwrap_run(["-v", "a", "--invert-filter", "b"])
+    let .Some(inv) = opts.invert_filter else {
+        assert false
+        return
+    }
+    assert inv.len() == 2u64
+    assert inv[0] == "a"
+    assert inv[1] == "b"
+}
+
+test "cli output format case insensitive" {
+    assert unwrap_run(["-o", "si"]).output_format == .Some(OutputFormat.Si)
+    assert unwrap_run(["-o", "SI"]).output_format == .Some(OutputFormat.Si)
+    assert unwrap_run(["-o", "b"]).output_format == .Some(OutputFormat.Bytes)
+    assert unwrap_run(["-o", "k"]).output_format == .Some(OutputFormat.KiB)
+    assert unwrap_run(["--output-format=KiB"]).output_format == .Some(OutputFormat.KiB)
+    assert unwrap_run(["-o", "m"]).output_format == .Some(OutputFormat.MiB)
+    assert unwrap_run(["-o", "mib"]).output_format == .Some(OutputFormat.MiB)
+    assert unwrap_run(["-o", "g"]).output_format == .Some(OutputFormat.GiB)
+    assert unwrap_run(["-o", "gib"]).output_format == .Some(OutputFormat.GiB)
+    assert unwrap_run(["-o", "t"]).output_format == .Some(OutputFormat.TiB)
+    assert unwrap_run(["-o", "tib"]).output_format == .Some(OutputFormat.TiB)
+    assert unwrap_run(["-o", "kb"]).output_format == .Some(OutputFormat.KB)
+    assert unwrap_run(["-o", "MB"]).output_format == .Some(OutputFormat.MB)
+    assert unwrap_run(["-o", "gb"]).output_format == .Some(OutputFormat.GB)
+    assert unwrap_run(["-o", "tb"]).output_format == .Some(OutputFormat.TB)
+    assert_cli_err(["-o", "invalid"])
+}
+
+test "cli filetime values" {
+    assert unwrap_run(["-m", "a"]).filetime == .Some(FileTimeKind.Accessed)
+    assert unwrap_run(["--filetime=accessed"]).filetime == .Some(FileTimeKind.Accessed)
+    assert unwrap_run(["-m", "c"]).filetime == .Some(FileTimeKind.Changed)
+    assert unwrap_run(["--filetime", "changed"]).filetime == .Some(FileTimeKind.Changed)
+    assert unwrap_run(["-m", "m"]).filetime == .Some(FileTimeKind.Modified)
+    assert unwrap_run(["-m", "modified"]).filetime == .Some(FileTimeKind.Modified)
+    assert_cli_err(["-m", "x"])
+}
+
+test "cli time filters allow leading hyphens" {
+    let opts = unwrap_run(["-M", "-5", "-A", "+10", "-y", "0"])
+    assert opts.mtime == .Some("-5")
+    assert opts.atime == .Some("+10")
+    assert opts.ctime == .Some("0")
+
+    let opts2 = unwrap_run(["--mtime=-3", "--atime", "-1", "-y+7"])
+    assert opts2.mtime == .Some("-3")
+    assert opts2.atime == .Some("-1")
+    assert opts2.ctime == .Some("+7")
+}
+
+test "cli positional args and double-dash separator" {
+    let opts = unwrap_run(["-r", "src", "--", "-weird", "--not-a-flag"])
+    assert opts.reverse
+    let .Some(ps) = opts.params else {
+        assert false
+        return
+    }
+    assert ps.len() == 3u64
+    assert ps[0] == "src"
+    assert ps[1] == "-weird"
+    assert ps[2] == "--not-a-flag"
+
+    let dash = unwrap_run(["-"])
+    let .Some(dp) = dash.params else {
+        assert false
+        return
+    }
+    assert dp.len() == 1u64
+    assert dp[0] == "-"
+}
+
+test "cli flag conflicts fail with CliUsage" {
+    assert_cli_err(["-e", "a", "-v", "b"])
+    assert_cli_err(["-e", "a", "-t"])
+    assert_cli_err(["-v", "a", "-t"])
+    assert_cli_err(["-t", "-d", "2"])
+    assert_cli_err(["-t", "-D"])
+    assert_cli_err(["-D", "-F"])
+    assert_cli_err(["--files-from", "a", "--files0-from", "b"])
+}
+
+test "cli unknown flags and invalid values fail with CliUsage" {
+    assert_cli_err(["-Q"])
+    assert_cli_err(["--unknown-flag"])
+    assert_cli_err(["-d"])
+    assert_cli_err(["--depth"])
+    assert_cli_err(["-d", "notanumber"])
+    assert_cli_err(["--threads=-1"])
+    assert_cli_err(["-w", "-r"])
+    assert_cli_err(["--reverse=true"])
+}

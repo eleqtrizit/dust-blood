@@ -50,11 +50,373 @@ pub struct ResolvedConfig {
     pub warnings: Vec<str> = [],
 }
 
-/// Discovers and parses TOML config, then merges it with `cli_opts`.
+struct FileConfig {
+    display_full_paths: Option<bool> = .None,
+    display_apparent_size: Option<bool> = .None,
+    reverse: Option<bool> = .None,
+    no_colors: Option<bool> = .None,
+    force_colors: Option<bool> = .None,
+    dim: Option<bool> = .None,
+    no_bars: Option<bool> = .None,
+    skip_total: Option<bool> = .None,
+    screen_reader: Option<bool> = .None,
+    ignore_hidden: Option<bool> = .None,
+    limit_filesystem: Option<bool> = .None,
+    shared_blocks: Option<bool> = .None,
+    output_format: Option<str> = .None,
+    min_size: Option<str> = .None,
+    only_dir: Option<bool> = .None,
+    only_file: Option<bool> = .None,
+    disable_progress: Option<bool> = .None,
+    depth: Option<u64> = .None,
+    bars_on_right: Option<bool> = .None,
+    threads: Option<u64> = .None,
+    output_json: Option<bool> = .None,
+    print_errors: Option<bool> = .None,
+    files0_from: Option<str> = .None,
+    number_of_lines: Option<u64> = .None,
+    files_from: Option<str> = .None,
+    collapse: Option<Vec<str>> = .None,
+    ignore_directory: Option<Vec<str>> = .None,
+    invert_filter: Option<Vec<str>> = .None,
+}
+
+struct ConfigParseError {
+    message: str,
+}
+
+fn read_toml_bool(doc: toml.Value, key: str) -> Option<bool> fails { ConfigParseError } {
+    let raw = doc.get(key)
+    let .Some(val) = raw else { return .None }
+    match val {
+        toml.Value.Bool { v } => .Some(v)
+        _ => fail ConfigParseError { message: "expected boolean for '${key}'" }
+    }
+}
+
+fn read_toml_u64(doc: toml.Value, key: str) -> Option<u64> fails { ConfigParseError } {
+    let raw = doc.get(key)
+    let .Some(val) = raw else { return .None }
+    match val {
+        toml.Value.Int { v } => {
+            if v < 0i64 {
+                fail ConfigParseError { message: "expected non-negative integer for '${key}'" }
+            }
+            .Some(v.to_u64())
+        }
+        _ => fail ConfigParseError { message: "expected integer for '${key}'" }
+    }
+}
+
+fn read_toml_str(doc: toml.Value, key: str) -> Option<str> fails { ConfigParseError } {
+    let raw = doc.get(key)
+    let .Some(val) = raw else { return .None }
+    match val {
+        toml.Value.Str { v } => .Some(v)
+        _ => fail ConfigParseError { message: "expected string for '${key}'" }
+    }
+}
+
+fn read_toml_str_list(doc: toml.Value, key: str) -> Option<Vec<str>> fails { ConfigParseError } {
+    let raw = doc.get(key)
+    let .Some(val) = raw else { return .None }
+    match move val {
+        toml.Value.Array { items } => {
+            let out: Vec<str> = []
+            for item in items {
+                match item {
+                    toml.Value.Str { v } => out.push(v.clone())
+                    _ => fail ConfigParseError { message: "expected array of strings for '${key}'" }
+                }
+            }
+            .Some(move out)
+        }
+        _ => fail ConfigParseError { message: "expected array of strings for '${key}'" }
+    }
+}
+
+fn parse_file_config(text: str) -> FileConfig fails { ConfigParseError } {
+    let doc = toml.parse(text) catch {
+        err => fail ConfigParseError { message: std.text.show(err) }
+    }
+    FileConfig {
+        display_full_paths: read_toml_bool(doc, "display-full-paths")?,
+        display_apparent_size: read_toml_bool(doc, "display-apparent-size")?,
+        reverse: read_toml_bool(doc, "reverse")?,
+        no_colors: read_toml_bool(doc, "no-colors")?,
+        force_colors: read_toml_bool(doc, "force-colors")?,
+        dim: read_toml_bool(doc, "dim")?,
+        no_bars: read_toml_bool(doc, "no-bars")?,
+        skip_total: read_toml_bool(doc, "skip-total")?,
+        screen_reader: read_toml_bool(doc, "screen-reader")?,
+        ignore_hidden: read_toml_bool(doc, "ignore-hidden")?,
+        limit_filesystem: read_toml_bool(doc, "limit-filesystem")?,
+        shared_blocks: read_toml_bool(doc, "shared-blocks")?,
+        output_format: read_toml_str(doc, "output-format")?,
+        min_size: read_toml_str(doc, "min-size")?,
+        only_dir: read_toml_bool(doc, "only-dir")?,
+        only_file: read_toml_bool(doc, "only-file")?,
+        disable_progress: read_toml_bool(doc, "disable-progress")?,
+        depth: read_toml_u64(doc, "depth")?,
+        bars_on_right: read_toml_bool(doc, "bars-on-right")?,
+        threads: read_toml_u64(doc, "threads")?,
+        output_json: read_toml_bool(doc, "output-json")?,
+        print_errors: read_toml_bool(doc, "print-errors")?,
+        files0_from: read_toml_str(doc, "files0-from")?,
+        number_of_lines: read_toml_u64(doc, "number-of-lines")?,
+        files_from: read_toml_str(doc, "files-from")?,
+        collapse: read_toml_str_list(doc, "collapse")?,
+        ignore_directory: read_toml_str_list(doc, "ignore-directory")?,
+        invert_filter: read_toml_str_list(doc, "invert-filter")?,
+    }
+}
+
+/// Computes the auto-discovery config file paths in priority order for `home` and optional `xdg_config_home`.
+pub fn config_search_paths(home: str, xdg_config_home: Option<str>) -> Vec<str> {
+    let config_home = match xdg_config_home {
+        .Some(xdg) if !xdg.is_empty() && xdg.starts_with("/") => xdg.clone()
+        _ => std.path.join(home, ".config")
+    }
+    [
+        std.path.join(home, ".dust.toml"),
+        std.path.join(std.path.join(config_home, "dust"), "config.toml"),
+    ]
+}
+
+fn load_file_config(explicit_path: Option<str>, mut warnings: Vec<str>) -> FileConfig needs { std.sys.Fs, std.sys.Env } {
+    match explicit_path {
+        .Some(path) => {
+            if !(std.sys.Fs.exists(path) ?? false) {
+                warnings.push("Config file \"${path}\" doesn't exists")
+                return FileConfig {}
+            }
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => {
+                    warnings.push("Ignoring invalid config file '${path}': unable to read file")
+                    return FileConfig {}
+                }
+                std.Malformed { .. } => {
+                    warnings.push("Ignoring invalid config file '${path}': invalid UTF-8")
+                    return FileConfig {}
+                }
+            }
+            parse_file_config(text) catch {
+                ConfigParseError { message } => {
+                    warnings.push("Ignoring invalid config file '${path}': ${message}")
+                    FileConfig {}
+                }
+            }
+        }
+        .None => {
+            let home_opt = std.sys.Env.var("HOME")
+            let .Some(home) = home_opt else { return FileConfig {} }
+            if home.is_empty() {
+                return FileConfig {}
+            }
+            let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+            let candidates = config_search_paths(home, xdg)
+            for path in candidates {
+                if std.sys.Fs.exists(path) ?? false {
+                    let read_res: Option<str> = try std.sys.Fs.read_text(path)
+                    if read_res is .Some(text) {
+                        let parsed = try parse_file_config(text)
+                        if parsed is .Ok(cfg) {
+                            return cfg
+                        }
+                    }
+                }
+            }
+            FileConfig {}
+        }
+    }
+}
+
+fn resolve_min_size(cli_min: Option<str>, file_min: Option<str>, mut warnings: Vec<str>) -> Option<u64> {
+    if cli_min is .Some(raw) {
+        let parsed = parse_min_size(raw)
+        if parsed is .Some(v) {
+            return .Some(v)
+        }
+        warnings.push("Ignoring invalid min-size: ${raw}")
+    }
+    if file_min is .Some(raw) {
+        let parsed = parse_min_size(raw)
+        if parsed is .Some(v) {
+            return .Some(v)
+        }
+        warnings.push("Ignoring invalid min-size: ${raw}")
+    }
+    .None
+}
+
+fn parse_opt_time_filter(opt: Option<str>, local_midnight_epoch: i64) -> Option<TimeFilter> fails { DustError } {
+    match opt {
+        .Some(v) => .Some(parse_time_filter(v, local_midnight_epoch)?)
+        .None => .None
+    }
+}
+
+fn opt_bool_or(file_val: Option<bool>, cli_val: bool) -> bool {
+    (file_val ?? false) || cli_val
+}
+
+fn resolve_path_list(cli_opts: CliOptions, file_cfg: FileConfig) -> Option<PathListSource> {
+    if cli_opts.files0_from is .Some(p) {
+        return .Some(PathListSource { path: p.clone(), nul_delimited: true })
+    }
+    if cli_opts.files_from is .Some(p) {
+        return .Some(PathListSource { path: p.clone(), nul_delimited: false })
+    }
+    if file_cfg.files0_from is .Some(p) {
+        return .Some(PathListSource { path: p.clone(), nul_delimited: true })
+    }
+    if file_cfg.files_from is .Some(p) {
+        return .Some(PathListSource { path: p.clone(), nul_delimited: false })
+    }
+    .None
+}
+
+fn resolve_params(cli_params: Option<Vec<str>>) -> Vec<str> {
+    match cli_params {
+        .Some(items) => {
+            let out: Vec<str> = []
+            for p in items {
+                if !p.is_empty() {
+                    out.push(p.clone())
+                }
+            }
+            out
+        }
+        .None => ["."]
+    }
+}
+
+/// Discovers and parses TOML config, then merges it with `cli_opts` and environment variables.
 ///
 /// Fails with `DustError.InvalidTimeFilter` on malformed `-M`/`-A`/`-y` values.
-pub fn load_and_resolve(_cli_opts: CliOptions, _local_midnight_epoch: i64) -> ResolvedConfig needs { std.sys.Fs, std.sys.Env } fails { DustError } {
+pub fn load_and_resolve(cli_opts: CliOptions, local_midnight_epoch: i64) -> ResolvedConfig needs { std.sys.Fs, std.sys.Env } fails { DustError } {
+    let warnings: Vec<str> = []
+    if cli_opts.stack_size.is_some() {
+        warnings.push("warning: --stack-size is deprecated and ignored")
+    }
+
+    let file_cfg = load_file_config(cli_opts.config, mut warnings)
+
+    let mtime = parse_opt_time_filter(cli_opts.mtime, local_midnight_epoch)?
+    let atime = parse_opt_time_filter(cli_opts.atime, local_midnight_epoch)?
+    let ctime = parse_opt_time_filter(cli_opts.ctime, local_midnight_epoch)?
+
+    let env_no_color = std.sys.Env.var("NO_COLOR").is_some()
+    let force_colors = opt_bool_or(file_cfg.force_colors, cli_opts.force_colors)
+    let no_colors = opt_bool_or(file_cfg.no_colors, cli_opts.no_colors) || env_no_color
+
+    let apparent_size = opt_bool_or(file_cfg.display_apparent_size, cli_opts.apparent_size)
+    let shared_blocks = opt_bool_or(file_cfg.shared_blocks, cli_opts.shared_blocks)
+        && !apparent_size
+        && !cli_opts.filecount
+        && cli_opts.filetime.is_none()
+
+    let output_format = match cli_opts.output_format {
+        .Some(f) => f
+        .None => match file_cfg.output_format {
+            .Some(s) => output_format_from_str(s) ?? OutputFormat.AutoIec
+            .None => OutputFormat.AutoIec
+        }
+    }
+
+    let min_size = resolve_min_size(cli_opts.min_size, file_cfg.min_size, mut warnings)
+    let path_list = resolve_path_list(cli_opts, file_cfg)
+
+    let depth = match cli_opts.depth {
+        .Some(d) => d
+        .None => file_cfg.depth ?? std.u64.MAX
+    }
+
+    let threads: Option<u64> = match cli_opts.threads {
+        .Some(t) => .Some(t)
+        .None => file_cfg.threads
+    }
+
+    let number_of_lines: Option<u64> = match cli_opts.number_of_lines {
+        .Some(n) => .Some(n)
+        .None => file_cfg.number_of_lines
+    }
+
+    let ignore_directory = match cli_opts.ignore_directory {
+        .Some(v) => v.clone()
+        .None => match file_cfg.ignore_directory {
+            .Some(v) => v.clone()
+            .None => []
+        }
+    }
+
+    let invert_filter = match cli_opts.invert_filter {
+        .Some(v) => v.clone()
+        .None => match file_cfg.invert_filter {
+            .Some(v) => v.clone()
+            .None => []
+        }
+    }
+
+    let filter = match cli_opts.filter {
+        .Some(v) => v.clone()
+        .None => []
+    }
+
+    let collapse = match cli_opts.collapse {
+        .Some(v) => v.clone()
+        .None => match file_cfg.collapse {
+            .Some(v) => v.clone()
+            .None => []
+        }
+    }
+
+    let ignore_all_in_file: Option<str> = match cli_opts.ignore_all_in_file {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+
+    let params = resolve_params(cli_opts.params)
+
     ResolvedConfig {
-        params: ["."],
+        depth: depth,
+        threads: threads,
+        number_of_lines: number_of_lines,
+        full_paths: opt_bool_or(file_cfg.display_full_paths, cli_opts.full_paths),
+        ignore_directory: move ignore_directory,
+        ignore_all_in_file: move ignore_all_in_file,
+        dereference_links: cli_opts.dereference_links,
+        limit_filesystem: opt_bool_or(file_cfg.limit_filesystem, cli_opts.limit_filesystem),
+        apparent_size: apparent_size,
+        shared_blocks: shared_blocks,
+        reverse: opt_bool_or(file_cfg.reverse, cli_opts.reverse),
+        no_colors: no_colors,
+        force_colors: force_colors,
+        dim: opt_bool_or(file_cfg.dim, cli_opts.dim),
+        no_bars: opt_bool_or(file_cfg.no_bars, cli_opts.no_percent_bars),
+        bars_on_right: opt_bool_or(file_cfg.bars_on_right, cli_opts.bars_on_right),
+        min_size: min_size,
+        screen_reader: opt_bool_or(file_cfg.screen_reader, cli_opts.screen_reader),
+        skip_total: opt_bool_or(file_cfg.skip_total, cli_opts.skip_total),
+        filecount: cli_opts.filecount,
+        ignore_hidden: opt_bool_or(file_cfg.ignore_hidden, cli_opts.ignore_hidden),
+        invert_filter: move invert_filter,
+        filter: move filter,
+        file_types: cli_opts.file_types,
+        terminal_width: cli_opts.terminal_width,
+        no_progress: opt_bool_or(file_cfg.disable_progress, cli_opts.no_progress),
+        print_errors: opt_bool_or(file_cfg.print_errors, cli_opts.print_errors),
+        only_dir: opt_bool_or(file_cfg.only_dir, cli_opts.only_dir),
+        only_file: opt_bool_or(file_cfg.only_file, cli_opts.only_file),
+        output_format: output_format,
+        output_json: opt_bool_or(file_cfg.output_json, cli_opts.output_json),
+        mtime: mtime,
+        atime: atime,
+        ctime: ctime,
+        path_list: move path_list,
+        collapse: move collapse,
+        filetime: cli_opts.filetime,
+        params: move params,
+        warnings: move warnings,
     }
 }

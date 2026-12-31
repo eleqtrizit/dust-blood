@@ -1,0 +1,154 @@
+namespace dustblood
+
+test "allocated_size_with_ntfs_cap normal and capped cases" {
+    assert allocated_size_with_ntfs_cap(100u64, 8u64, 4096u64) == 4096u64
+    assert allocated_size_with_ntfs_cap(0u64, 0u64, 4096u64) == 0u64
+    let huge_blocks = 1_000_000u64
+    assert allocated_size_with_ntfs_cap(100u64, huge_blocks, 4096u64) == 4096u64
+    assert allocated_size_with_ntfs_cap(5000u64, huge_blocks, 4096u64) == 8192u64
+    assert allocated_size_with_ntfs_cap(100u64, 8u64, 0u64) == 4096u64
+}
+
+test "decode_utf8_lossy handles valid ASCII, UTF-8, and invalid bytes" {
+    assert decode_utf8_lossy(std.bytes.of_str("hello.txt")) == "hello.txt"
+    assert decode_utf8_lossy(std.bytes.of_str("日本語")) == "日本語"
+    let bad: Vec<u8> = [0x61u8, 0xFFu8, 0x62u8]
+    assert decode_utf8_lossy(bad.view_of()) == "a\u{FFFD}b"
+}
+
+test "stat_entry reads regular file, directory, and symlink metadata" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-plat-")?
+        defer std.r#test.TempDir.close(move tmp) catch { _ => () }
+
+        let file_path = tmp.join("sample.txt")?
+        let payload = std.bytes.of_str("hello world 12345")
+        std.sys.Fs.write(file_path, payload)?
+
+        let dir_path = tmp.join("subdir")?
+        std.sys.Fs.create_dir(dir_path)?
+
+        let link_path = tmp.join("link.txt")?
+        std.os.symlink(file_path, link_path) catch { _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, link_path) }
+
+        let .Some(f_app) = stat_entry(file_path, true, false) else {
+            assert false
+            return
+        }
+        assert f_app.size == 17u64
+        assert f_app.is_file
+        assert !f_app.is_dir
+        assert !f_app.is_symlink
+        assert f_app.inode_device.is_some()
+        assert f_app.times.mtime > 0i64
+
+        let .Some(f_blk) = stat_entry(file_path, false, false) else {
+            assert false
+            return
+        }
+        assert f_blk.is_file
+        assert f_blk.inode_device == f_app.inode_device
+
+        let .Some(d_meta) = stat_entry(dir_path, true, false) else {
+            assert false
+            return
+        }
+        assert d_meta.is_dir
+        assert !d_meta.is_file
+
+        assert is_symlink_path(link_path)
+        assert !is_symlink_path(file_path)
+        assert read_link_target(link_path)? == file_path
+
+        let .Some(l_no_follow) = stat_entry(link_path, true, false) else {
+            assert false
+            return
+        }
+        assert l_no_follow.is_symlink
+        assert !l_no_follow.is_file
+
+        let .Some(l_follow) = stat_entry(link_path, true, true) else {
+            assert false
+            return
+        }
+        assert l_follow.is_file
+        assert !l_follow.is_symlink
+        assert l_follow.size == 17u64
+        assert l_follow.inode_device == f_app.inode_device
+
+        let missing = tmp.join("does-not-exist")?
+        assert stat_entry(missing, true, false).is_none()
+        let err_res = try stat_entry_with_error(missing, true, false)
+        assert err_res == .Err(DirListError.NotFound)
+    }
+}
+
+test "list_dir_entries lists files, subdirs, and handles missing dir" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-dir-")?
+        defer std.r#test.TempDir.close(move tmp) catch { _ => () }
+
+        std.sys.Fs.write(tmp.join("a.txt")?, std.bytes.of_str("aaa"))?
+        std.sys.Fs.create_dir(tmp.join("sub")?)?
+
+        let entries = list_dir_entries(tmp.path()) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert entries.len() == 2u64
+        let saw_a = false
+        let saw_sub = false
+        for e in entries {
+            if e.name == "a.txt" {
+                saw_a = true
+                assert e.kind == std.sys.FileKind.File || e.kind == std.sys.FileKind.Other
+            }
+            if e.name == "sub" {
+                saw_sub = true
+                assert e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Other
+            }
+        }
+        assert saw_a
+        assert saw_sub
+
+        let missing_res = try list_dir_entries(tmp.join("nope")?)
+        assert missing_res == .Err(DirListError.NotFound)
+    }
+}
+
+test "canonicalize_if_absolute preserves relative and resolves absolute" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert canonicalize_if_absolute("rel/path") == "rel/path"
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-canon-")?
+        defer std.r#test.TempDir.close(move tmp) catch { _ => () }
+
+        let dot_path = "${tmp.path()}/."
+        let resolved = canonicalize_if_absolute(dot_path)
+        assert !resolved.ends_with("/.")
+    }
+}
+
+test "is_stdout_tty respects Stdio.Capture test layer" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        assert !is_stdout_tty()
+        std.sys.Stdio.Capture.set_tty(true)
+        assert is_stdout_tty()
+    }
+}
+
+test "local_utc_offset_secs and local_midnight_epoch work under Clock.Fixed" {
+    provide { std.sys.Clock.Fixed } {
+        assert local_utc_offset_secs() == 0i64
+        assert local_midnight_epoch() == 0i64
+    }
+}
+
+test "terminal_width returns positive width" {
+    provide { std.os.Libc } {
+        let w = terminal_width()
+        assert w > 0u64
+    }
+}

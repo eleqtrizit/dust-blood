@@ -1,0 +1,196 @@
+namespace dustblood
+
+const TEST_MIDNIGHT: i64 = 1700000000i64
+
+test "config search paths with and without XDG_CONFIG_HOME" {
+    let with_xdg = config_search_paths("/home/test", .Some("/tmp/config"))
+    assert with_xdg.len() == 2u64
+    assert with_xdg[0] == "/home/test/.dust.toml"
+    assert with_xdg[1] == "/tmp/config/dust/config.toml"
+
+    let without_xdg = config_search_paths("/home/test", .None)
+    assert without_xdg.len() == 2u64
+    assert without_xdg[0] == "/home/test/.dust.toml"
+    assert without_xdg[1] == "/home/test/.config/dust/config.toml"
+
+    let rel_xdg = config_search_paths("/home/test", .Some("relative/path"))
+    assert rel_xdg[1] == "/home/test/.config/dust/config.toml"
+}
+
+test "config loads explicit TOML with renamed keys and merges CLI" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/etc/dust")?
+        std.sys.write_text("/etc/dust/custom.toml", """
+display-full-paths = true
+display-apparent-size = true
+no-bars = true
+disable-progress = true
+reverse = true
+dim = true
+depth = 3
+threads = 6
+number-of-lines = 12
+output-format = "si"
+min-size = "2KiB"
+collapse = ["vendor"]
+ignore-directory = ["target"]
+invert-filter = ["tmp"]
+""")?
+
+        let cli_opts = CliOptions {
+            config: .Some("/etc/dust/custom.toml"),
+            depth: .Some(5u64),
+            bars_on_right: true,
+        }
+        let cfg = load_and_resolve(cli_opts, TEST_MIDNIGHT)?
+        assert cfg.warnings.is_empty()
+        assert cfg.full_paths
+        assert cfg.apparent_size
+        assert cfg.no_bars
+        assert cfg.no_progress
+        assert cfg.reverse
+        assert cfg.dim
+        assert cfg.bars_on_right
+        assert cfg.depth == 5u64
+        assert cfg.threads == .Some(6u64)
+        assert cfg.number_of_lines == .Some(12u64)
+        assert cfg.output_format == OutputFormat.Si
+        assert cfg.min_size == .Some(2048u64)
+        assert cfg.collapse.len() == 1u64
+        assert cfg.collapse[0] == "vendor"
+        assert cfg.ignore_directory.len() == 1u64
+        assert cfg.ignore_directory[0] == "target"
+        assert cfg.invert_filter.len() == 1u64
+        assert cfg.invert_filter[0] == "tmp"
+        assert cfg.params.len() == 1u64
+        assert cfg.params[0] == "."
+    }
+}
+
+test "config auto-discovers ~/.dust.toml before XDG config" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Fs.make_dir_all("/home/alice")?
+        std.sys.Fs.make_dir_all("/xdg/dust")?
+        std.sys.write_text("/home/alice/.dust.toml", "depth = 2\nreverse = true\n")?
+        std.sys.write_text("/xdg/dust/config.toml", "depth = 9\n")?
+
+        let cfg = load_and_resolve(CliOptions {}, TEST_MIDNIGHT)?
+        assert cfg.depth == 2u64
+        assert cfg.reverse
+    }
+}
+
+test "config falls back to XDG config when ~/.dust.toml missing or invalid" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/bob")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Fs.make_dir_all("/home/bob")?
+        std.sys.Fs.make_dir_all("/xdg/dust")?
+        std.sys.write_text("/home/bob/.dust.toml", "not valid toml ===\n")?
+        std.sys.write_text("/xdg/dust/config.toml", "depth = 7\nonly-dir = true\n")?
+
+        let cfg = load_and_resolve(CliOptions {}, TEST_MIDNIGHT)?
+        assert cfg.warnings.is_empty()
+        assert cfg.depth == 7u64
+        assert cfg.only_dir
+    }
+}
+
+test "config explicit missing or invalid file records warning and uses defaults" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        let missing_cfg = load_and_resolve(CliOptions { config: .Some("/no/such/file.toml") }, TEST_MIDNIGHT)?
+        assert missing_cfg.warnings.len() == 1u64
+        assert missing_cfg.warnings[0].contains("doesn't exists")
+        assert missing_cfg.depth == std.u64.MAX
+
+        std.sys.Fs.make_dir_all("/bad")?
+        std.sys.write_text("/bad/broken.toml", "depth = \"not-an-int\"\n")?
+        let broken_cfg = load_and_resolve(CliOptions { config: .Some("/bad/broken.toml") }, TEST_MIDNIGHT)?
+        assert broken_cfg.warnings.len() == 1u64
+        assert broken_cfg.warnings[0].contains("Ignoring invalid config file")
+        assert broken_cfg.depth == std.u64.MAX
+    }
+}
+
+test "config CLI overrides config for lists, min-size, output-format, and path-list" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/dust.toml", """
+output-format = "kb"
+min-size = "1KiB"
+files-from = "/from-config.txt"
+collapse = ["a", "b"]
+ignore-directory = ["x"]
+invert-filter = ["old"]
+""")?
+
+        let cli_opts = CliOptions {
+            config: .Some("/cfg/dust.toml"),
+            output_format: .Some(OutputFormat.MiB),
+            min_size: .Some("3KB"),
+            files0_from: .Some("/from-cli.nul"),
+            collapse: .Some(["c"]),
+            ignore_directory: .Some(["y", "z"]),
+            invert_filter: .Some(["new"]),
+            params: .Some(["", "dir1", "", "dir2"]),
+        }
+        let cfg = load_and_resolve(cli_opts, TEST_MIDNIGHT)?
+        assert cfg.output_format == OutputFormat.MiB
+        assert cfg.min_size == .Some(3000u64)
+        assert cfg.path_list == .Some(PathListSource { path: "/from-cli.nul", nul_delimited: true })
+        assert cfg.collapse.len() == 1u64
+        assert cfg.collapse[0] == "c"
+        assert cfg.ignore_directory.len() == 2u64
+        assert cfg.ignore_directory[0] == "y"
+        assert cfg.invert_filter.len() == 1u64
+        assert cfg.invert_filter[0] == "new"
+        assert cfg.params.len() == 2u64
+        assert cfg.params[0] == "dir1"
+        assert cfg.params[1] == "dir2"
+    }
+}
+
+test "config NO_COLOR and LS_COLORS environment variables" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        std.sys.Env.Test.set("LS_COLORS", "di=01;34:*.rs=32")
+
+        let cfg = load_and_resolve(CliOptions {}, TEST_MIDNIGHT)?
+        assert cfg.no_colors
+        assert !(cfg.force_colors || (!cfg.no_colors && true))
+        assert std.sys.Env.var("LS_COLORS") == .Some("di=01;34:*.rs=32")
+
+        let forced = load_and_resolve(CliOptions { force_colors: true }, TEST_MIDNIGHT)?
+        assert forced.force_colors
+        assert forced.force_colors || (!forced.no_colors && false)
+    }
+}
+
+test "config time filters and shared-blocks interaction" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        let cfg = load_and_resolve(CliOptions {
+            mtime: .Some("+2"),
+            atime: .Some("-3"),
+            ctime: .Some("1"),
+            shared_blocks: true,
+            stack_size: .Some(1024u64),
+        }, TEST_MIDNIGHT)?
+        assert cfg.mtime == .Some(TimeFilter { op: TimeOp.LessThan, bound_epoch: TEST_MIDNIGHT - 3i64 * 86400i64 })
+        assert cfg.atime == .Some(TimeFilter { op: TimeOp.GreaterThan, bound_epoch: TEST_MIDNIGHT - 3i64 * 86400i64 })
+        assert cfg.ctime == .Some(TimeFilter { op: TimeOp.Equal, bound_epoch: TEST_MIDNIGHT - 2i64 * 86400i64 })
+        assert cfg.shared_blocks
+        assert cfg.warnings.len() == 1u64
+        assert cfg.warnings[0].contains("--stack-size")
+
+        let disabled_shared = load_and_resolve(CliOptions {
+            shared_blocks: true,
+            apparent_size: true,
+        }, TEST_MIDNIGHT)?
+        assert !disabled_shared.shared_blocks
+
+        let bad_time = try load_and_resolve(CliOptions { mtime: .Some("abc") }, TEST_MIDNIGHT)
+        assert bad_time is .Err(DustError.InvalidTimeFilter { .. })
+    }
+}

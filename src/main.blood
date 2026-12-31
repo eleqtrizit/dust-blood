@@ -1,5 +1,7 @@
 namespace dustblood
 
+const DEFAULT_TERMINAL_HEIGHT: u64 = 30u64
+
 /// Program entry point for `dustblood`.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
@@ -14,7 +16,59 @@ fn write_stdout_ignoring_pipe(text: str) -> bool needs { std.sys.Stdio } {
     true
 }
 
-fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+fn write_stderr_raw(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+fn print_dust_error(err: DustError) needs { std.sys.Stdio } {
+    match err {
+        DustError.CliUsage { message } => std.sys.Stdio.eprintln(message)
+        DustError.InvalidRegex { pattern, detail } => {
+            std.sys.Stdio.eprintln("Ignoring bad value for regex ${pattern}: ${detail}")
+        }
+        DustError.InvalidTimeFilter { value } => {
+            std.sys.Stdio.eprintln("Ignoring invalid time filter: ${value}")
+        }
+        DustError.Io { path, detail } => {
+            std.sys.Stdio.eprintln("Failed to read file ${path}: ${detail}")
+        }
+    }
+}
+
+fn default_terminal_lines() -> u64 needs { std.os.Libc } {
+    let height = match terminal_size() {
+        .Some(ts) => std.num.max(ts.height, DEFAULT_TERMINAL_HEIGHT)
+        .None => DEFAULT_TERMINAL_HEIGHT
+    }
+    height - 10u64
+}
+
+fn build_keep_collapsed(collapse: [str], target_dirs: [str]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for collapse_dir in collapse {
+        for target_dir in target_dirs {
+            let joined = std.path.join(target_dir, collapse_dir)
+            out.insert(normalize_path(joined))
+            out.insert(joined)
+        }
+    }
+    out
+}
+
+fn filter_non_empty(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !item.is_empty() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let raw_args = std.os.args()
     let action = parse_args(raw_args) catch {
         DustError.CliUsage { message } => {
@@ -22,30 +76,101 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             return 2u8
         }
         other => {
-            std.sys.Stdio.eprintln(std.text.show(other))
+            print_dust_error(other)
             return 1u8
         }
     }
 
     match move action {
         CliAction.Help { text } => {
-            write_stdout_ignoring_pipe(text)
+            let _ = write_stdout_ignoring_pipe(text)
             0u8
         }
         CliAction.Version { text } => {
-            write_stdout_ignoring_pipe(text)
+            let _ = write_stdout_ignoring_pipe(text)
             0u8
         }
         CliAction.Run { options } => {
+            let has_stack_size = options.stack_size.is_some()
             let midnight = local_midnight_epoch()
             let cfg = load_and_resolve(options, midnight) catch {
                 err => {
-                    std.sys.Stdio.eprintln(std.text.show(err))
+                    print_dust_error(err)
                     return 1u8
                 }
             }
-            let dirs = simplify_dir_names(cfg.params)
-            let walked = walk(dirs, WalkOptions {
+            for warn in cfg.warnings {
+                std.sys.Stdio.eprintln(warn)
+            }
+            if has_stack_size {
+                std.sys.Stdio.eprintln(
+                    "warning: --stack-size/-S is deprecated and ignored; the walker no longer recurses, so a custom stack is unnecessary."
+                )
+            }
+
+            let raw_target_dirs = match cfg.path_list {
+                .Some(src) => {
+                    let (paths, maybe_warn) = read_paths_from_source(src.path, src.nul_delimited)
+                    if maybe_warn is .Some(w) {
+                        std.sys.Stdio.eprintln(w)
+                    }
+                    paths
+                }
+                .None => cfg.params.clone()
+            }
+            let target_dirs = filter_non_empty(raw_target_dirs)
+
+            let invert_patterns: Vec<str> = []
+            for p in cfg.invert_filter {
+                invert_patterns.push(p.clone())
+            }
+            if cfg.ignore_all_in_file is .Some(ig_path) {
+                let extra = read_ignore_patterns_from_file(ig_path) catch {
+                    err => {
+                        print_dust_error(err)
+                        return 1u8
+                    }
+                }
+                for p in extra {
+                    invert_patterns.push(p.clone())
+                }
+            }
+
+            let allowed_filesystems = if cfg.limit_filesystem {
+                get_filesystem_devices(target_dirs, cfg.dereference_links)
+            } else {
+                Set.new()
+            }
+
+            let simplified_dirs = simplify_dir_names(target_dirs)
+            let ignore_directories = build_ignore_directories(cfg.ignore_directory, simplified_dirs)
+            let keep_collapsed = build_keep_collapsed(cfg.collapse, target_dirs)
+
+            let term_w = cfg.terminal_width ?? terminal_width()
+            let default_lines = if cfg.depth != std.u64.MAX || cfg.output_json {
+                std.u64.MAX
+            } else {
+                default_terminal_lines()
+            }
+            let number_of_lines = cfg.number_of_lines ?? default_lines
+
+            let env_no_color = std.sys.Env.var_bytes("NO_COLOR").is_some()
+            let colors_on = should_enable_color(
+                cfg.no_colors,
+                cfg.force_colors,
+                env_no_color,
+                is_stdout_tty(),
+            )
+            let using_a_filter = !cfg.filter.is_empty() || !invert_patterns.is_empty()
+
+            let walked = walk(simplified_dirs, WalkOptions {
+                ignore_directories,
+                filter_patterns: cfg.filter,
+                invert_filter_patterns: invert_patterns,
+                allowed_filesystems,
+                mtime: cfg.mtime,
+                atime: cfg.atime,
+                ctime: cfg.ctime,
                 use_apparent_size: cfg.apparent_size,
                 by_filecount: cfg.filecount,
                 by_filetime: cfg.filetime,
@@ -54,27 +179,39 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 threads: cfg.threads,
             }) catch {
                 err => {
-                    std.sys.Stdio.eprintln(std.text.show(err))
+                    print_dust_error(err)
                     return 1u8
                 }
             }
-            let tree = get_biggest(move walked.roots, AggregateOptions {
-                min_size: cfg.min_size,
-                only_dir: cfg.only_dir,
-                only_file: cfg.only_file,
-                number_of_lines: cfg.number_of_lines ?? 20u64,
-                depth: cfg.depth,
-                short_paths: !cfg.full_paths,
-                by_filetime: cfg.filetime,
-            })
-            let term_w = cfg.terminal_width ?? match terminal_size() {
-                .Some(ts) => ts.width
-                .None => 80u64
+
+            let tree = if cfg.file_types {
+                get_all_file_types(walked.roots, number_of_lines, cfg.filetime)
+            } else {
+                get_biggest(move walked.roots, AggregateOptions {
+                    min_size: cfg.min_size,
+                    only_dir: cfg.only_dir,
+                    only_file: cfg.only_file,
+                    number_of_lines,
+                    depth: cfg.depth,
+                    using_a_filter,
+                    short_paths: !cfg.full_paths,
+                    by_filetime: cfg.filetime,
+                    keep_collapsed,
+                })
             }
+
+            let err_text = format_errors(walked.errors, cfg.print_errors)
+            if !err_text.is_empty() {
+                let _ = write_stderr_raw(err_text)
+            }
+            if tree.children.is_empty() && !walked.errors.file_not_found.is_empty() {
+                return 1u8
+            }
+
             let disp_opts = DisplayOptions {
                 short_paths: !cfg.full_paths,
                 is_reversed: !cfg.reverse,
-                colors_on: cfg.force_colors || (!cfg.no_colors && is_stdout_tty()),
+                colors_on,
                 dim: cfg.dim,
                 by_filecount: cfg.filecount,
                 by_filetime: cfg.filetime,
@@ -92,11 +229,7 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             } else {
                 render_tree(tree, disp_opts)
             }
-            write_stdout_ignoring_pipe(out)
-            let err_text = format_errors(walked.errors, cfg.print_errors)
-            if !err_text.is_empty() {
-                std.sys.Stdio.eprintln(err_text)
-            }
+            let _ = write_stdout_ignoring_pipe(out)
             0u8
         }
     }

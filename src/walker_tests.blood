@@ -1,0 +1,344 @@
+namespace dustblood
+
+priv fn wt_write_bytes(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = Vec.filled(size, 65u8)
+    std.sys.Fs.write(path, data)?
+}
+
+priv fn wt_find_child(node: Node, suffix: str) -> Option<Node> {
+    for c in node.children {
+        if c.name.ends_with(suffix) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn wt_count_nodes(node: Node) -> u64 {
+    let count = 1u64
+    for c in node.children {
+        count += wt_count_nodes(c)
+    }
+    count
+}
+
+test "normalize_path collapses slashes and dots without folding parent dir" {
+    std.r#test.assert_eq("empty", normalize_path(""), "")
+    std.r#test.assert_eq("dot", normalize_path("."), ".")
+    std.r#test.assert_eq("dot_slash", normalize_path("./"), ".")
+    std.r#test.assert_eq("leading_dot", normalize_path("./a"), "./a")
+    std.r#test.assert_eq("double_leading_dot", normalize_path("././a"), "./a")
+    std.r#test.assert_eq("interior_dots", normalize_path("a/././b///"), "a/b")
+    std.r#test.assert_eq("trailing_dot", normalize_path("src/."), "src")
+    std.r#test.assert_eq("trailing_dots", normalize_path("c/././."), "c")
+    std.r#test.assert_eq("root", normalize_path("/"), "/")
+    std.r#test.assert_eq("root_slashes", normalize_path("///"), "/")
+    std.r#test.assert_eq("root_dot", normalize_path("/."), "/")
+    std.r#test.assert_eq("abs_norm", normalize_path("/a//b/./c/"), "/a/b/c")
+    std.r#test.assert_eq("parent_kept", normalize_path("a/../b"), "a/../b")
+}
+
+test "simplify_dir_names deduplicates and removes covered subdirs" {
+    std.r#test.assert_eq("single", simplify_dir_names(["a"]), ["a"])
+    std.r#test.assert_eq(
+        "rm_subdir_child_first",
+        simplify_dir_names(["a/b/c", "a/b", "a/b/d/f"]),
+        ["a/b"],
+    )
+    std.r#test.assert_eq(
+        "rm_subdir_parent_first",
+        simplify_dir_names(["a/b", "a/b/c", "a/b/d/f"]),
+        ["a/b"],
+    )
+    std.r#test.assert_eq(
+        "duplicates",
+        simplify_dir_names(["a/b", "a/b//", "a/././b///", "c", "c/", "c/.", "c/././", "c/././."]),
+        ["a/b", "c"],
+    )
+    std.r#test.assert_eq(
+        "substring_names_not_merged",
+        simplify_dir_names(["src/", "src_v2"]),
+        ["src", "src_v2"],
+    )
+    std.r#test.assert_eq(
+        "root_covers_abs",
+        simplify_dir_names(["/usr/local", "/"]),
+        ["/"],
+    )
+    std.r#test.assert_eq(
+        "empty_filtered",
+        simplify_dir_names(["", "src/.", ""]),
+        ["src"],
+    )
+}
+
+test "walk apparent size, allocated blocks, filecount, and filetime" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-walk-basic-")?
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let sub = "$root/sub"
+        std.sys.Fs.make_dir_all(sub)?
+        wt_write_bytes("$root/a.txt", 100u64)?
+        wt_write_bytes("$sub/b.txt", 250u64)?
+
+        let res_app = walk([root.clone()], WalkOptions { use_apparent_size: true })?
+        std.r#test.assert_eq("apparent roots len", res_app.roots.len(), 1u64)
+        let r_app = res_app.roots[0]
+        assert(r_app.is_dir)
+        let root_own = match stat_entry(root, true, false) {
+            .Some(m) => m.size
+            .None => 0u64
+        }
+        let sub_own = match stat_entry(sub, true, false) {
+            .Some(m) => m.size
+            .None => 0u64
+        }
+        std.r#test.assert_eq("apparent total", r_app.size, root_own + sub_own + 350u64)
+
+        let res_blk = walk([root.clone()], WalkOptions { use_apparent_size: false })?
+        std.r#test.assert_eq("blocks roots len", res_blk.roots.len(), 1u64)
+        assert(res_blk.roots[0].size > 0u64)
+
+        let res_fc = walk([root.clone()], WalkOptions { by_filecount: true })?
+        std.r#test.assert_eq("filecount roots len", res_fc.roots.len(), 1u64)
+        std.r#test.assert_eq("filecount total", res_fc.roots[0].size, 2u64)
+        let .Some(sub_fc) = wt_find_child(res_fc.roots[0], "/sub") else {
+            assert(false)
+            return ()
+        }
+        std.r#test.assert_eq("filecount sub", sub_fc.size, 1u64)
+
+        let res_ft = walk([root.clone()], WalkOptions { by_filetime: .Some(FileTimeKind.Modified) })?
+        std.r#test.assert_eq("filetime roots len", res_ft.roots.len(), 1u64)
+        assert(res_ft.roots[0].size > 1_000_000_000u64)
+    }
+}
+
+test "walk hardlink deduplication across single and multiple roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-walk-hardlink-")?
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let dir_a = "$root/a"
+        let dir_b = "$root/b"
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+        let f1 = "$dir_a/orig.bin"
+        let f2 = "$dir_a/link_same_dir.bin"
+        let f3 = "$dir_b/link_other_dir.bin"
+        wt_write_bytes(f1, 8192u64)?
+        std.os.link(f1, f2)?
+        std.os.link(f1, f3)?
+
+        // Default mode: hardlink counted only once even across two roots
+        let res_dedup = walk([dir_a.clone(), dir_b.clone()], WalkOptions { use_apparent_size: false })?
+        std.r#test.assert_eq("dedup roots", res_dedup.roots.len(), 2u64)
+        // dir_a has orig.bin (1 file), link_same_dir.bin dropped; dir_b has link_other_dir.bin dropped
+        std.r#test.assert_eq("dir_a children dedup", res_dedup.roots[0].children.len(), 1u64)
+        std.r#test.assert_eq("dir_b children dedup", res_dedup.roots[1].children.len(), 0u64)
+
+        // Apparent size mode: hardlinks are NOT deduplicated
+        let res_app = walk([dir_a.clone(), dir_b.clone()], WalkOptions { use_apparent_size: true })?
+        std.r#test.assert_eq("dir_a children apparent", res_app.roots[0].children.len(), 2u64)
+        std.r#test.assert_eq("dir_b children apparent", res_app.roots[1].children.len(), 1u64)
+    }
+}
+
+test "walk symlink handling: root symlink, non-root symlink, -L, and cycle protection" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-walk-symlink-")?
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let target_dir = "$root/target_dir"
+        std.sys.Fs.make_dir_all(target_dir)?
+        wt_write_bytes("$target_dir/payload.txt", 500u64)?
+
+        let root_link = "$root/root_link"
+        std.os.symlink(target_dir, root_link)?
+
+        // Root symlink is ALWAYS followed even when follow_links is false
+        let res_root_link = walk([root_link.clone()], WalkOptions { by_filecount: true, follow_links: false })?
+        std.r#test.assert_eq("root symlink followed filecount", res_root_link.roots[0].size, 1u64)
+
+        // Non-root symlink without -L is NOT followed into target_dir
+        let holder = "$root/holder"
+        std.sys.Fs.make_dir_all(holder)?
+        std.os.symlink(target_dir, "$holder/sub_link")?
+        let res_no_follow = walk([holder.clone()], WalkOptions { by_filecount: true, follow_links: false })?
+        std.r#test.assert_eq("non-root symlink not followed", res_no_follow.roots[0].size, 0u64)
+
+        // Non-root symlink WITH -L IS followed into target_dir
+        let res_follow = walk([holder.clone()], WalkOptions { by_filecount: true, follow_links: true })?
+        std.r#test.assert_eq("non-root symlink followed", res_follow.roots[0].size, 1u64)
+
+        // Recursive cycle: loop/self_link -> loop
+        let loop_dir = "$root/loop"
+        std.sys.Fs.make_dir_all(loop_dir)?
+        wt_write_bytes("$loop_dir/data.txt", 123u64)?
+        std.os.symlink(loop_dir, "$loop_dir/self_link")?
+
+        let res_cycle_no_l = walk([loop_dir.clone()], WalkOptions { use_apparent_size: true, follow_links: false })?
+        std.r#test.assert_eq("cycle without -L terminates", res_cycle_no_l.roots.len(), 1u64)
+
+        let res_cycle_l_app = walk([loop_dir.clone()], WalkOptions { use_apparent_size: true, follow_links: true })?
+        std.r#test.assert_eq("cycle with -L -s terminates", res_cycle_l_app.roots.len(), 1u64)
+        assert(wt_count_nodes(res_cycle_l_app.roots[0]) <= 3u64)
+
+        let res_cycle_l_dedup = walk([loop_dir.clone()], WalkOptions { use_apparent_size: false, follow_links: true })?
+        std.r#test.assert_eq("cycle with -L dedup terminates", res_cycle_l_dedup.roots.len(), 1u64)
+        // self_link has same inode as loop_dir so clean_inodes drops it
+        std.r#test.assert_eq("cycle dedup drops self_link", res_cycle_l_dedup.roots[0].children.len(), 1u64)
+    }
+}
+
+test "walk filters: -i hidden, -X ignore dir, -e/-v regex, -I file, -x fs, and time filters" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-walk-filters-")?
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let skip_dir = "$root/skipme"
+        let hidden_dir = "$root/.secret"
+        std.sys.Fs.make_dir_all(skip_dir)?
+        std.sys.Fs.make_dir_all(hidden_dir)?
+        wt_write_bytes("$root/keep.rs", 200u64)?
+        wt_write_bytes("$root/drop.log", 300u64)?
+        wt_write_bytes("$root/.dotfile", 400u64)?
+        wt_write_bytes("$hidden_dir/inside.rs", 500u64)?
+        wt_write_bytes("$skip_dir/ignored.rs", 600u64)?
+
+        // -i ignore hidden
+        let res_hidden = walk([root.clone()], WalkOptions { by_filecount: true, ignore_hidden: true })?
+        std.r#test.assert_eq("ignore_hidden count", res_hidden.roots[0].size, 3u64)
+
+        // -X ignore directory (relative)
+        let ig_set = build_ignore_directories(["skipme"], [root.clone()])
+        let res_ig = walk([root.clone()], WalkOptions { by_filecount: true, ignore_hidden: true, ignore_directories: ig_set })?
+        std.r#test.assert_eq("ignore_directory count", res_ig.roots[0].size, 2u64)
+
+        // -e filter regex
+        let res_inc = walk([root.clone()], WalkOptions {
+            by_filecount: true,
+            ignore_hidden: true,
+            filter_patterns: ["\\.rs$"],
+        })?
+        std.r#test.assert_eq("filter regex count", res_inc.roots[0].size, 2u64)
+
+        // -v invert filter regex
+        let res_inv = walk([root.clone()], WalkOptions {
+            by_filecount: true,
+            ignore_hidden: true,
+            invert_filter_patterns: ["\\.log$", "skipme"],
+        })?
+        std.r#test.assert_eq("invert filter count", res_inv.roots[0].size, 1u64)
+
+        // -I ignore patterns from file
+        let pat_file = "$root/patterns.txt"
+        std.sys.write_text(pat_file, "\\.log$\nskipme\npatterns\\.txt$\n")?
+        let pats = read_ignore_patterns_from_file(pat_file)?
+        let res_ifile = walk([root.clone()], WalkOptions {
+            by_filecount: true,
+            ignore_hidden: true,
+            invert_filter_patterns: pats,
+        })?
+        std.r#test.assert_eq("ignore file count", res_ifile.roots[0].size, 1u64)
+
+        // Invalid regex returns DustError.InvalidRegex
+        let bad_re = try walk([root.clone()], WalkOptions { filter_patterns: ["[unclosed"] })
+        assert(bad_re.is_err())
+        if bad_re is .Err(DustError.InvalidRegex { pattern, .. }) {
+            std.r#test.assert_eq("invalid regex pattern", pattern, "[unclosed")
+        } else {
+            assert(false)
+        }
+
+        // -x allowed filesystems
+        let devs = get_filesystem_devices([root.clone()], false)
+        assert(!devs.is_empty())
+        let res_same_fs = walk([root.clone()], WalkOptions { by_filecount: true, ignore_hidden: true, allowed_filesystems: devs })?
+        assert(res_same_fs.roots[0].size >= 3u64)
+
+        let fake_devs: Set<u64> = Set.new()
+        fake_devs.insert(999_999_999u64)
+        let res_other_fs = walk([root.clone()], WalkOptions { by_filecount: true, allowed_filesystems: fake_devs })?
+        std.r#test.assert_eq("different fs skips children", res_other_fs.roots[0].children.len(), 0u64)
+
+        // Time filter: files just created have mtime near now, so LessThan(1000) filters all out
+        let res_old = walk([root.clone()], WalkOptions {
+            by_filecount: true,
+            mtime: .Some(TimeFilter { op: TimeOp.LessThan, bound_epoch: 1000i64 }),
+        })?
+        std.r#test.assert_eq("mtime LessThan old filters all", res_old.roots[0].size, 0u64)
+
+        // GreaterThan(1000) keeps all files
+        let res_new = walk([root.clone()], WalkOptions {
+            by_filecount: true,
+            ignore_hidden: true,
+            mtime: .Some(TimeFilter { op: TimeOp.GreaterThan, bound_epoch: 1000i64 }),
+        })?
+        assert(res_new.roots[0].size >= 3u64)
+    }
+}
+
+test "read_paths_from_source handles newline, NUL, and missing files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-walk-paths-")?
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+
+        let nl_file = "$root/list.txt"
+        std.sys.write_text(nl_file, "a\nb/c\n")?
+        let (nl_paths, nl_warn) = read_paths_from_source(nl_file, false)
+        std.r#test.assert_eq("nl paths", nl_paths, ["a", "b/c"])
+        assert(nl_warn.is_none())
+
+        let nul_file = "$root/list0.txt"
+        let nul_bytes = std.bytes.Bytes.new()
+        nul_bytes.push_str("alpha")
+        nul_bytes.push_byte(0u8)
+        nul_bytes.push_str("beta")
+        nul_bytes.push_byte(0u8)
+        std.sys.Fs.write(nul_file, std.bytes.Bytes.into_vec(move nul_bytes))?
+        let (nul_paths, nul_warn) = read_paths_from_source(nul_file, true)
+        std.r#test.assert_eq("nul paths", nul_paths, ["alpha", "beta"])
+        assert(nul_warn.is_none())
+
+        let (miss_paths, miss_warn) = read_paths_from_source("$root/does-not-exist.txt", false)
+        std.r#test.assert_eq("missing fallback", miss_paths, ["."])
+        assert(miss_warn.is_some())
+    }
+}
+
+test "walk records missing root and permission denied errors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("dustblood-walk-errors-")?
+        defer { let _: Option<()> = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let missing = "$root/no_such_path_xyz"
+
+        let res_miss = walk([missing.clone()], WalkOptions {})?
+        std.r#test.assert_eq("missing roots empty", res_miss.roots.len(), 0u64)
+        assert(res_miss.errors.file_not_found.contains(missing))
+
+        let locked = "$root/locked"
+        std.sys.Fs.make_dir_all(locked)?
+        wt_write_bytes("$locked/secret.txt", 10u64)?
+
+        let lock_cmd = std.sys.command("chmod")
+        lock_cmd.args.push("000")
+        lock_cmd.args.push(locked.clone())
+        let _: Option<std.sys.Output> = try std.sys.Process.run(lock_cmd)
+
+        let res_perm = walk([root.clone()], WalkOptions {})?
+        // Restore permissions before any assertion so TempDir.close always succeeds
+        let restore_cmd = std.sys.command("chmod")
+        restore_cmd.args.push("755")
+        restore_cmd.args.push(locked.clone())
+        let _: Option<std.sys.Output> = try std.sys.Process.run(restore_cmd)
+
+        // Non-root users get EACCES recorded in no_permissions; root bypasses chmod 000
+        if !res_perm.errors.no_permissions.is_empty() {
+            assert(res_perm.errors.no_permissions.contains(locked))
+        }
+    }
+}

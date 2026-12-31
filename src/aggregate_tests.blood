@@ -1,0 +1,335 @@
+namespace dustblood
+
+fn make_file(name: str, size: u64, depth: u64) -> Node {
+    Node {
+        name: name.clone(),
+        size: size,
+        children: [],
+        inode_device: .None,
+        depth: depth,
+        is_dir: false,
+        is_file: true,
+    }
+}
+
+fn make_dir(name: str, size: u64, depth: u64, move children: Vec<Node>) -> Node {
+    Node {
+        name: name.clone(),
+        size: size,
+        children: children,
+        inode_device: .None,
+        depth: depth,
+        is_dir: true,
+        is_file: false,
+    }
+}
+
+test "get_biggest empty roots returns synthetic total" {
+    let tree = get_biggest([], AggregateOptions {})
+    assert tree.name == "(total)"
+    assert tree.size == 0u64
+    assert tree.children.is_empty()
+}
+
+test "get_biggest selects top N largest nodes across nested tree" {
+    let sub_a = make_dir("root/a", 600u64, 1u64, [
+        make_file("root/a/big.bin", 500u64, 2u64),
+        make_file("root/a/small.bin", 100u64, 2u64),
+    ])
+    let sub_b = make_dir("root/b", 300u64, 1u64, [
+        make_file("root/b/mid.bin", 300u64, 2u64),
+    ])
+    let loose = make_file("root/c.txt", 50u64, 1u64)
+    let root = make_dir("root", 950u64, 0u64, [sub_a, sub_b, loose])
+
+    // Top 3 nodes: root/a (600), root/a/big.bin (500), root/b (300)
+    // Next in heap would be root/b/mid.bin (300), root/a/small.bin (100), root/c.txt (50)
+    let tree = get_biggest([root], AggregateOptions { number_of_lines: 3u64 })
+    assert tree.name == "root"
+    assert tree.size == 950u64
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == "root/a"
+    assert tree.children[0u64].children.len() == 1u64
+    assert tree.children[0u64].children[0u64].name == "root/a/big.bin"
+    assert tree.children[1u64].name == "root/b"
+    assert tree.children[1u64].children.is_empty()
+}
+
+test "get_biggest depth limit prunes single root and preserves multiple roots at depth 0" {
+    let leaf = make_file("root/sub/leaf", 100u64, 2u64)
+    let sub = make_dir("root/sub", 100u64, 1u64, [leaf])
+    let root = make_dir("root", 100u64, 0u64, [sub])
+
+    let d0 = get_biggest([root], AggregateOptions { depth: 0u64 })
+    assert d0.name == "root"
+    assert d0.children.is_empty()
+
+    let leaf2 = make_file("root/sub/leaf", 100u64, 2u64)
+    let sub2 = make_dir("root/sub", 100u64, 1u64, [leaf2])
+    let root2 = make_dir("root", 100u64, 0u64, [sub2])
+
+    let d1 = get_biggest([root2], AggregateOptions { depth: 1u64 })
+    assert d1.children.len() == 1u64
+    assert d1.children[0u64].name == "root/sub"
+    assert d1.children[0u64].children.is_empty()
+
+    // Multiple roots with depth = 0 still displays top-level roots under (total)
+    let r_a = make_dir("dir_a", 200u64, 0u64, [make_file("dir_a/x", 200u64, 1u64)])
+    let r_b = make_dir("dir_b", 100u64, 0u64, [make_file("dir_b/y", 100u64, 1u64)])
+    let multi_d0 = get_biggest([r_a, r_b], AggregateOptions { depth: 0u64 })
+    assert multi_d0.name == "(total)"
+    assert multi_d0.size == 300u64
+    assert multi_d0.children.len() == 2u64
+    assert multi_d0.children[0u64].name == "dir_a"
+    assert multi_d0.children[0u64].children.is_empty()
+    assert multi_d0.children[1u64].name == "dir_b"
+    assert multi_d0.children[1u64].children.is_empty()
+}
+
+test "get_biggest only_dir filters out files" {
+    let sub = make_dir("root/sub", 150u64, 1u64, [make_file("root/sub/f", 150u64, 2u64)])
+    let f = make_file("root/big.txt", 500u64, 1u64)
+    let root = make_dir("root", 650u64, 0u64, [sub, f])
+
+    let tree = get_biggest([root], AggregateOptions { only_dir: true })
+    assert tree.children.len() == 1u64
+    assert tree.children[0u64].name == "root/sub"
+    assert tree.children[0u64].children.is_empty()
+}
+
+test "get_biggest only_file flattens leaf files directly under root" {
+    let sub = make_dir("root/sub", 400u64, 1u64, [
+        make_file("root/sub/a.bin", 300u64, 2u64),
+        make_file("root/sub/b.bin", 100u64, 2u64),
+    ])
+    let top_file = make_file("root/top.bin", 200u64, 1u64)
+    let root = make_dir("root", 600u64, 0u64, [sub, top_file])
+
+    let tree = get_biggest([root], AggregateOptions { only_file: true, number_of_lines: 2u64 })
+    assert tree.name == "root"
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == "root/sub/a.bin"
+    assert tree.children[0u64].size == 300u64
+    assert tree.children[0u64].children.is_empty()
+    assert tree.children[1u64].name == "root/top.bin"
+    assert tree.children[1u64].size == 200u64
+    assert tree.children[1u64].children.is_empty()
+}
+
+test "get_biggest min_size is strictly greater" {
+    let root = make_dir("root", 301u64, 0u64, [
+        make_file("root/exact", 100u64, 1u64),
+        make_file("root/above", 101u64, 1u64),
+        make_file("root/below", 50u64, 1u64),
+    ])
+
+    let tree = get_biggest([root], AggregateOptions { min_size: .Some(100u64) })
+    assert tree.children.len() == 1u64
+    assert tree.children[0u64].name == "root/above"
+}
+
+test "get_biggest using_a_filter hides empty dirs but keeps zero-size files" {
+    let root = make_dir("root", 10u64, 0u64, [
+        make_dir("root/empty_dir", 0u64, 1u64, []),
+        make_file("root/zero_file", 0u64, 1u64),
+        make_dir("root/nonempty_dir", 10u64, 1u64, [make_file("root/nonempty_dir/f", 10u64, 2u64)]),
+    ])
+
+    let tree = get_biggest([root], AggregateOptions { using_a_filter: true })
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == "root/nonempty_dir"
+    assert tree.children[1u64].name == "root/zero_file"
+}
+
+test "get_biggest keep_collapsed prevents expanding collapsed directory" {
+    let many = make_dir("root/many", 500u64, 1u64, [
+        make_file("root/many/hello_file", 500u64, 2u64),
+    ])
+    let other = make_dir("root/other", 200u64, 1u64, [
+        make_file("root/other/world_file", 200u64, 2u64),
+    ])
+    let root = make_dir("root", 700u64, 0u64, [many, other])
+
+    let collapsed: Set<str> = Set.new()
+    collapsed.insert("root/many")
+
+    let tree = get_biggest([root], AggregateOptions { keep_collapsed: collapsed })
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == "root/many"
+    assert tree.children[0u64].size == 500u64
+    assert tree.children[0u64].children.is_empty()
+    assert tree.children[1u64].name == "root/other"
+    assert tree.children[1u64].children.len() == 1u64
+    assert tree.children[1u64].children[0u64].name == "root/other/world_file"
+}
+
+test "get_biggest disambiguates duplicate top-level directory names" {
+    let dave = make_dir("tests/dave/dup_name", 200u64, 0u64, [])
+    let andy = make_dir("tests/andy/dup_name", 100u64, 0u64, [])
+    let ci = make_dir("ci", 50u64, 0u64, [])
+
+    let tree = get_biggest([dave, andy, ci], AggregateOptions { short_paths: true, only_dir: true })
+    assert tree.name == "(total)"
+    assert tree.size == 350u64
+    assert tree.children.len() == 3u64
+    assert tree.children[0u64].name == "tests/dave/dup_name(dave)"
+    assert tree.children[1u64].name == "tests/andy/dup_name(andy)"
+    assert tree.children[2u64].name == "ci"
+}
+
+test "get_biggest disambiguates multi-level duplicate names and respects full_paths" {
+    let a = make_dir("alpha/shared/dup", 20u64, 0u64, [])
+    let b = make_dir("beta/shared/dup", 10u64, 0u64, [])
+
+    let tree = get_biggest([a, b], AggregateOptions { short_paths: true })
+    assert tree.children[0u64].name == "alpha/shared/dup(shared)(alpha)"
+    assert tree.children[1u64].name == "beta/shared/dup(shared)(beta)"
+
+    // When short_paths is false (-p), do not rename
+    let a2 = make_dir("alpha/shared/dup", 20u64, 0u64, [])
+    let b2 = make_dir("beta/shared/dup", 10u64, 0u64, [])
+    let full_tree = get_biggest([a2, b2], AggregateOptions { short_paths: false })
+    assert full_tree.children[0u64].name == "alpha/shared/dup"
+    assert full_tree.children[1u64].name == "beta/shared/dup"
+}
+
+test "get_biggest tie-breaking orders descending by size then name" {
+    let root = make_dir("root", 300u64, 0u64, [
+        make_file("root/a", 100u64, 1u64),
+        make_file("root/c", 100u64, 1u64),
+        make_file("root/b", 100u64, 1u64),
+    ])
+
+    // Top 2 picks lexicographically largest names first ("root/c", then "root/b")
+    let tree = get_biggest([root], AggregateOptions { number_of_lines: 2u64 })
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == "root/c"
+    assert tree.children[1u64].name == "root/b"
+}
+
+test "get_biggest multiple roots with by_filetime takes max timestamp" {
+    let r1 = make_dir("d1", 1593604800u64, 0u64, [])
+    let r2 = make_dir("d2", 1656676800u64, 0u64, [])
+    let r3 = make_dir("d3", 1625140800u64, 0u64, [])
+
+    let tree = get_biggest([r1, r2, r3], AggregateOptions { by_filetime: .Some(FileTimeKind.Modified) })
+    assert tree.name == "(total)"
+    assert tree.size == 1656676800u64
+    assert tree.children.len() == 3u64
+    assert tree.children[0u64].name == "d2"
+    assert tree.children[1u64].name == "d3"
+    assert tree.children[2u64].name == "d1"
+}
+
+test "get_biggest with by_filecount sizes and skip_total root children" {
+    // In -f mode, walker sets each file size = 1 and each dir size = child file count.
+    let sub1 = make_dir("root/sub1", 2u64, 1u64, [
+        make_file("root/sub1/a", 1u64, 2u64),
+        make_file("root/sub1/b", 1u64, 2u64),
+    ])
+    let sub2 = make_dir("root/sub2", 1u64, 1u64, [
+        make_file("root/sub2/c", 1u64, 2u64),
+    ])
+    let root = make_dir("root", 3u64, 0u64, [sub1, sub2])
+
+    let tree = get_biggest([root], AggregateOptions { number_of_lines: 10u64 })
+    // Display skips root when --skip-total is set and renders tree.children directly.
+    assert tree.size == 3u64
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == "root/sub1"
+    assert tree.children[0u64].size == 2u64
+    assert tree.children[1u64].name == "root/sub2"
+    assert tree.children[1u64].size == 1u64
+}
+
+test "get_all_file_types folds remaining into others and re-sorts by size" {
+    let nodes = [
+        make_file("Cargo.toml", 40u64, 1u64),
+        make_file("README.md", 30u64, 1u64),
+        make_file("build.rs", 20u64, 1u64),
+        make_file("Cargo.lock", 10u64, 1u64),
+    ]
+
+    // limit = 2: keeps 1 top extension (.toml = 40) and folds remaining into (others) = 60,
+    // which must sort ahead of .toml.
+    let tree = get_all_file_types(nodes, 2u64, .None)
+    assert tree.name == "(total)"
+    assert tree.size == 100u64
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == "(others)"
+    assert tree.children[0u64].size == 60u64
+    assert tree.children[1u64].name == ".toml"
+    assert tree.children[1u64].size == 40u64
+}
+
+test "get_all_file_types handles no extension, dotfiles, directories, and tie-breaking" {
+    let sub = make_dir("root/sub", 999u64, 1u64, [
+        make_file("root/sub/Makefile", 50u64, 2u64),
+        make_file("root/sub/.gitignore", 25u64, 2u64),
+        make_file("root/sub/.bashrc.bak", 75u64, 2u64),
+        make_file("root/sub/a.rs", 75u64, 2u64),
+    ])
+    let root = make_dir("root", 999u64, 0u64, [sub])
+
+    // Totals: .rs = 75, .bak = 75, (no extension) = 50 + 25 = 75.
+    // Tie-breaking descending: .rs > .bak > (no extension).
+    let tree = get_all_file_types([root], 10u64, .None)
+    assert tree.name == "(total)"
+    assert tree.size == 225u64
+    assert tree.children.len() == 3u64
+    assert tree.children[0u64].name == ".rs"
+    assert tree.children[0u64].size == 75u64
+    assert tree.children[1u64].name == ".bak"
+    assert tree.children[1u64].size == 75u64
+    assert tree.children[2u64].name == "(no extension)"
+    assert tree.children[2u64].size == 75u64
+}
+
+test "get_all_file_types with by_filetime uses max timestamp" {
+    let nodes = [
+        make_file("a.log", 1593604800u64, 1u64),
+        make_file("b.log", 1656676800u64, 1u64),
+        make_file("c.txt", 1625140800u64, 1u64),
+        make_file("d.md", 1600000000u64, 1u64),
+    ]
+
+    let tree = get_all_file_types(nodes, 2u64, .Some(FileTimeKind.Modified))
+    assert tree.name == "(total)"
+    assert tree.size == 1656676800u64
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == ".log"
+    assert tree.children[0u64].size == 1656676800u64
+    assert tree.children[1u64].name == "(others)"
+    assert tree.children[1u64].size == 1625140800u64
+}
+
+test "get_all_file_types empty input returns zero total" {
+    let tree = get_all_file_types([], 5u64, .None)
+    assert tree.name == "(total)"
+    assert tree.size == 0u64
+    assert tree.children.is_empty()
+}
+
+test "get_biggest zero lines returns root with no children" {
+    let root = make_dir("root", 100u64, 0u64, [make_file("root/a", 100u64, 1u64)])
+    let tree = get_biggest([root], AggregateOptions { number_of_lines: 0u64 })
+    assert tree.name == "root"
+    assert tree.size == 100u64
+    assert tree.children.is_empty()
+}
+
+test "get_all_file_types limit 1 keeps top extension plus others" {
+    let nodes = [
+        make_file("a.rs", 50u64, 1u64),
+        make_file("b.md", 20u64, 1u64),
+        make_file("c.txt", 10u64, 1u64),
+    ]
+    let tree = get_all_file_types(nodes, 1u64, .None)
+    assert tree.size == 80u64
+    assert tree.children.len() == 2u64
+    assert tree.children[0u64].name == ".rs"
+    assert tree.children[0u64].size == 50u64
+    assert tree.children[1u64].name == "(others)"
+    assert tree.children[1u64].size == 30u64
+}
+

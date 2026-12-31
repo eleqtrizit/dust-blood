@@ -1,0 +1,153 @@
+namespace dustblood
+
+test "output_format_from_str parses all variants case-insensitively" {
+    assert output_format_from_str("si") == .Some(OutputFormat.Si)
+    assert output_format_from_str("SI") == .Some(OutputFormat.Si)
+    assert output_format_from_str("b") == .Some(OutputFormat.Bytes)
+    assert output_format_from_str("B") == .Some(OutputFormat.Bytes)
+    assert output_format_from_str("k") == .Some(OutputFormat.KiB)
+    assert output_format_from_str("KiB") == .Some(OutputFormat.KiB)
+    assert output_format_from_str("m") == .Some(OutputFormat.MiB)
+    assert output_format_from_str("mib") == .Some(OutputFormat.MiB)
+    assert output_format_from_str("g") == .Some(OutputFormat.GiB)
+    assert output_format_from_str("GIB") == .Some(OutputFormat.GiB)
+    assert output_format_from_str("t") == .Some(OutputFormat.TiB)
+    assert output_format_from_str("tib") == .Some(OutputFormat.TiB)
+    assert output_format_from_str("kb") == .Some(OutputFormat.KB)
+    assert output_format_from_str("MB") == .Some(OutputFormat.MB)
+    assert output_format_from_str("gb") == .Some(OutputFormat.GB)
+    assert output_format_from_str("tb") == .Some(OutputFormat.TB)
+    assert output_format_from_str("") == .None
+    assert output_format_from_str("invalid") == .None
+}
+
+test "human_readable_number auto IEC matches dust" {
+    assert human_readable_number(0u64, OutputFormat.AutoIec) == "0B"
+    assert human_readable_number(1u64, OutputFormat.AutoIec) == "1B"
+    assert human_readable_number(956u64, OutputFormat.AutoIec) == "956B"
+    assert human_readable_number(1004u64, OutputFormat.AutoIec) == "1004B"
+    assert human_readable_number(1024u64, OutputFormat.AutoIec) == "1.0Ki"
+    assert human_readable_number(1536u64, OutputFormat.AutoIec) == "1.5Ki"
+    assert human_readable_number(10188u64, OutputFormat.AutoIec) == "9.9Ki"
+    assert human_readable_number(10189u64, OutputFormat.AutoIec) == "10Ki"
+    assert human_readable_number(1024u64 * 10u64 - 1u64, OutputFormat.AutoIec) == "10Ki"
+    assert human_readable_number(1024u64 * 512u64, OutputFormat.AutoIec) == "512Ki"
+    assert human_readable_number(1048576u64, OutputFormat.AutoIec) == "1.0Mi"
+    assert human_readable_number(1073741824u64 - 1u64, OutputFormat.AutoIec) == "1023Mi"
+    assert human_readable_number(1073741824u64 * 20u64, OutputFormat.AutoIec) == "20Gi"
+    assert human_readable_number(1099511627776u64, OutputFormat.AutoIec) == "1.0Ti"
+    assert human_readable_number(1099511627776u64 * 234u64, OutputFormat.AutoIec) == "234Ti"
+    assert human_readable_number(1125899906842624u64, OutputFormat.AutoIec) == "1.0Pi"
+}
+
+test "human_readable_number SI and fixed units match dust" {
+    assert human_readable_number(1024u64 * 100u64, OutputFormat.Si) == "102K"
+    assert human_readable_number(9999u64, OutputFormat.Si) == "10K"
+    assert human_readable_number(1023u64, OutputFormat.Bytes) == "1023B"
+    assert human_readable_number(1023u64, OutputFormat.KB) == "1K"
+    assert human_readable_number(1023u64, OutputFormat.KiB) == "0Ki"
+    assert human_readable_number(1024u64, OutputFormat.KiB) == "1Ki"
+    assert human_readable_number(1024u64 * 512u64, OutputFormat.KiB) == "512Ki"
+    assert human_readable_number(1048576u64, OutputFormat.KiB) == "1024Ki"
+    assert human_readable_number(1048576u64 * 20000u64, OutputFormat.MiB) == "20000Mi"
+    assert human_readable_number(1073741824u64 * 20u64, OutputFormat.GiB) == "20Gi"
+}
+
+test "parse_min_size matches dust config tests" {
+    assert parse_min_size("55") == .Some(55u64)
+    assert parse_min_size("12344321") == .Some(12344321u64)
+    assert parse_min_size("95RUBBISH") == .None
+    assert parse_min_size("10Ki") == .Some(10u64 * 1024u64)
+    assert parse_min_size("10MiB") == .Some(10u64 * 1048576u64)
+    assert parse_min_size("10M") == .Some(10u64 * 1048576u64)
+    assert parse_min_size("10Mb") == .Some(10u64 * 1000000u64)
+    assert parse_min_size("2Gi") == .Some(2u64 * 1073741824u64)
+    assert parse_min_size("1kb") == .Some(1000u64)
+    assert parse_min_size("2KB") == .Some(2000u64)
+    assert parse_min_size("1.5M") == .None
+    assert parse_min_size("1 M") == .None
+    assert parse_min_size("-5") == .None
+    assert parse_min_size("99999999T") == .None
+    assert parse_min_size("18446744073709551616") == .None
+    assert parse_min_size("18446744073709551615") == .Some(std.u64.MAX)
+}
+
+test "parse_time_filter handles +n, -n, n, and invalid inputs" {
+    let day = 86400i64
+    let midnight = 1700006400i64
+    let plus = try parse_time_filter("+7", midnight)
+    assert plus.ok() == .Some(TimeFilter { op: TimeOp.LessThan, bound_epoch: midnight - 8i64 * day })
+
+    let minus = try parse_time_filter("-7", midnight)
+    assert minus.ok() == .Some(TimeFilter { op: TimeOp.GreaterThan, bound_epoch: midnight - 7i64 * day })
+
+    let exact = try parse_time_filter("0", midnight)
+    assert exact.ok() == .Some(TimeFilter { op: TimeOp.Equal, bound_epoch: midnight - day })
+
+    let bad = try parse_time_filter("abc", midnight)
+    assert bad.is_err()
+    let empty = try parse_time_filter("", midnight)
+    assert empty.is_err()
+    let plus_only = try parse_time_filter("+", midnight)
+    assert plus_only.is_err()
+}
+
+test "format_with_commas formats numbers" {
+    assert format_with_commas(0u64) == "0"
+    assert format_with_commas(999u64) == "999"
+    assert format_with_commas(1000u64) == "1,000"
+    assert format_with_commas(12345u64) == "12,345"
+    assert format_with_commas(1234567u64) == "1,234,567"
+}
+
+test "format_filetime_iso formats UTC and offset timestamps" {
+    assert format_filetime_iso(0i64, 0i64) == "1970-01-01T00:00:00"
+    assert format_filetime_iso(1689120000i64, 0i64) == "2023-07-12T00:00:00"
+    assert format_filetime_iso(1577880000i64, 0i64) == "2020-01-01T12:00:00"
+    assert format_filetime_iso(1577880000i64, 3600i64) == "2020-01-01T13:00:00"
+    assert format_filetime_iso(1577880000i64, -7200i64) == "2020-01-01T10:00:00"
+}
+
+test "truncate_to_width handles ASCII and CJK wide characters" {
+    assert truncate_to_width("short", 10u64) == "short"
+    assert truncate_to_width("abcdefghij", 8u64) == "abcdef.."
+    // 7 wide chars (14 cols) + ".." (2 cols) = 16 cols <= 17
+    let wide = "ラウトは難しいですラウトは難しいです"
+    assert truncate_to_width(wide, 17u64) == "ラウトは難しい.."
+    assert display_width(truncate_to_width(wide, 17u64)) <= 17u64
+}
+
+test "printable_name extracts basename or keeps full path" {
+    assert printable_name("/short", true) == "short"
+    assert printable_name("/a/b/c/", true) == "c"
+    assert printable_name("/", true) == "/"
+    assert printable_name(".", true) == "."
+    assert printable_name("(total)", true) == "(total)"
+    assert printable_name("/a/b/c", false) == "/a/b/c"
+}
+
+test "parse_ls_colors and ANSI helpers" {
+    let def = parse_ls_colors(.None)
+    assert ls_color_code_for(def, "src", true, false) == .Some("01;34")
+    assert ls_color_code_for(def, "link", false, true) == .Some("01;36")
+
+    let empty = parse_ls_colors(.Some(""))
+    assert ls_color_code_for(empty, "src", true, false) == .None
+
+    let custom = parse_ls_colors(.Some("di=34:*.rs=32:*.tar.gz=01;31:*.gz=31"))
+    assert ls_color_code_for(custom, "dir", true, false) == .Some("34")
+    assert ls_color_code_for(custom, "main.rs", false, false) == .Some("32")
+    assert ls_color_code_for(custom, "archive.tar.gz", false, false) == .Some("01;31")
+    assert ls_color_code_for(custom, "file.gz", false, false) == .Some("31")
+    assert ls_color_code_for(custom, "plain.txt", false, false) == .None
+
+    assert ansi_wrap("", "hi") == "hi"
+    assert ansi_red("4.0Ki").ends_with("4.0Ki\u{1b}[0m") || ansi_red("4.0Ki").len() == 14u64
+    assert ansi_dark_gray("█").len() == 12u64
+
+    assert should_enable_color(false, true, true, false)
+    assert !should_enable_color(true, false, false, true)
+    assert !should_enable_color(false, false, true, true)
+    assert !should_enable_color(false, false, false, false)
+    assert should_enable_color(false, false, false, true)
+}

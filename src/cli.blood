@@ -52,15 +52,604 @@ pub struct CliOptions {
     pub filetime: Option<FileTimeKind> = .None,
 }
 
+const VERSION_TEXT: str = "dustblood 0.1.0\n"
+
+const HELP_TEXT: str = """
+Like du but more intuitive
+
+Usage: dustblood [OPTIONS] [PATH]...
+
+Arguments:
+  [PATH]...  Input files or directories
+
+Options:
+  -d, --depth <DEPTH>                 Depth to show
+  -T, --threads <THREADS>             Number of threads to use
+      --config <FILE>                 Specify a config file to use
+  -n, --number-of-lines <NUMBER>      Display the 'n' largest entries
+  -p, --full-paths                    Subdirectories will not have their path shortened
+  -X, --ignore-directory <PATH>       Exclude any file or directory with this path
+  -I, --ignore-all-in-file <FILE>     Exclude paths matching regexes listed in this file
+  -L, --dereference-links             Treat symlinks as directories and go into them
+  -x, --limit-filesystem              Only count entries on the same filesystem
+  -s, --apparent-size                 Use file length instead of blocks
+      --shared-blocks                 Count shared copy-on-write blocks only once
+  -r, --reverse                       Print tree upside down (biggest highest)
+  -c, --no-colors                     No colors will be printed
+  -C, --force-colors                  Force colors print
+      --dim                           Dim the percent bars (grey)
+  -b, --no-percent-bars               No percent bars or percentages will be displayed
+  -B, --bars-on-right                 Percent bars moved to right side of screen
+  -z, --min-size <MIN_SIZE>           Minimum size file to include in output
+  -R, --screen-reader                 Screen reader output without bars
+      --skip-total                    No total row will be displayed
+  -f, --filecount                     Directory size is number of child files
+  -i, --ignore-hidden                 Do not display hidden files
+  -v, --invert-filter <REGEX>         Exclude filepaths matching this regex
+  -e, --filter <REGEX>                Only include filepaths matching this regex
+  -t, --file-types                    Show only file types
+  -w, --terminal-width <WIDTH>        Override auto detection of terminal width
+  -P, --no-progress                   Disable the progress indication
+      --print-errors                  Print path with errors
+  -D, --only-dir                      Only directories will be displayed
+  -F, --only-file                     Only files will be displayed
+  -o, --output-format <FORMAT>        Changes output display size (si, b, k, m, g, t, kb, mb, gb, tb)
+  -S, --stack-size <STACK_SIZE>       Deprecated; accepted for compatibility and ignored
+  -j, --output-json                   Output the directory tree as JSON
+  -M, --mtime <MTIME>                 Filter files by modification time in days ([+|-]N)
+  -A, --atime <ATIME>                 Filter files by access time in days ([+|-]N)
+  -y, --ctime <CTIME>                 Filter files by change time in days ([+|-]N)
+      --files0-from <FILES0_FROM>     Read NUL-terminated paths from FILE ('-' for stdin)
+      --files-from <FILES_FROM>       Read newline-terminated paths from FILE ('-' for stdin)
+      --collapse <COLLAPSE>           Keep these directories collapsed
+  -m, --filetime <FILETIME>           Directory size is max filetime (a/accessed, c/changed, m/modified)
+  -h, --help                          Print help
+  -V, --version                       Print version
+"""
+
+fn cli_parse_u64(flag: str, val: str) -> u64 fails { DustError } {
+    std.num.parse_u64(val) catch {
+        std.Malformed { .. } => fail DustError.CliUsage { message: "error: invalid value '${val}' for '${flag}': expected a non-negative integer" }
+        std.Overflow { .. } => fail DustError.CliUsage { message: "error: invalid value '${val}' for '${flag}': integer overflow" }
+    }
+}
+
+fn cli_parse_output_format(flag: str, val: str) -> OutputFormat fails { DustError } {
+    match output_format_from_str(val) {
+        .Some(fmt) => fmt
+        .None => fail DustError.CliUsage { message: "error: invalid value '${val}' for '${flag}' [possible values: si, b, k, kib, m, mib, g, gib, t, tib, kb, mb, gb, tb]" }
+    }
+}
+
+fn cli_parse_filetime(flag: str, val: str) -> FileTimeKind fails { DustError } {
+    match val {
+        "a" | "accessed" => FileTimeKind.Accessed
+        "c" | "changed" => FileTimeKind.Changed
+        "m" | "modified" => FileTimeKind.Modified
+        _ => fail DustError.CliUsage { message: "error: invalid value '${val}' for '${flag}' [possible values: a, accessed, c, changed, m, modified]" }
+    }
+}
+
+fn push_opt_vec(mut slot: Option<Vec<str>>, val: str) {
+    match move slot {
+        .Some(v) => {
+            v.push(val.clone())
+            slot = .Some(move v)
+        }
+        .None => {
+            let v: Vec<str> = [val.clone()]
+            slot = .Some(move v)
+        }
+    }
+}
+
+fn take_next_value(args: [str], mut idx: u64, flag: str, allow_hyphen: bool) -> str fails { DustError } {
+    if idx + 1u64 >= args.len() {
+        fail DustError.CliUsage { message: "error: a value is required for '${flag}' but none was supplied" }
+    }
+    let next = args[idx + 1u64]
+    if !allow_hyphen && next.len() > 1u64 && next.starts_with("-") {
+        fail DustError.CliUsage { message: "error: a value is required for '${flag}' but none was supplied" }
+    }
+    idx += 1u64
+    next.clone()
+}
+
+fn validate_conflicts(opts: CliOptions) fails { DustError } {
+    if opts.invert_filter.is_some() && opts.filter.is_some() {
+        fail DustError.CliUsage { message: "error: the argument '--invert-filter <REGEX>' cannot be used with '--filter <REGEX>'" }
+    }
+    if opts.invert_filter.is_some() && opts.file_types {
+        fail DustError.CliUsage { message: "error: the argument '--invert-filter <REGEX>' cannot be used with '--file-types'" }
+    }
+    if opts.filter.is_some() && opts.file_types {
+        fail DustError.CliUsage { message: "error: the argument '--filter <REGEX>' cannot be used with '--file-types'" }
+    }
+    if opts.file_types && opts.depth.is_some() {
+        fail DustError.CliUsage { message: "error: the argument '--file-types' cannot be used with '--depth <DEPTH>'" }
+    }
+    if opts.file_types && opts.only_dir {
+        fail DustError.CliUsage { message: "error: the argument '--file-types' cannot be used with '--only-dir'" }
+    }
+    if opts.only_dir && opts.only_file {
+        fail DustError.CliUsage { message: "error: the argument '--only-dir' cannot be used with '--only-file'" }
+    }
+    if opts.files0_from.is_some() && opts.files_from.is_some() {
+        fail DustError.CliUsage { message: "error: the argument '--files0-from <FILES0_FROM>' cannot be used with '--files-from <FILES_FROM>'" }
+    }
+}
+
+fn apply_long_option(
+    name: str,
+    inline_val: Option<str>,
+    args: [str],
+    mut idx: u64,
+    mut opts: CliOptions,
+) -> Option<CliAction> fails { DustError } {
+    let flag_display = "--${name}"
+    match name {
+        "help" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--help'" }
+            }
+            return .Some(CliAction.Help { text: HELP_TEXT })
+        }
+        "version" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--version'" }
+            }
+            return .Some(CliAction.Version { text: VERSION_TEXT })
+        }
+        "full-paths" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--full-paths'" }
+            }
+            opts.full_paths = true
+        }
+        "dereference-links" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--dereference-links'" }
+            }
+            opts.dereference_links = true
+        }
+        "limit-filesystem" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--limit-filesystem'" }
+            }
+            opts.limit_filesystem = true
+        }
+        "apparent-size" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--apparent-size'" }
+            }
+            opts.apparent_size = true
+        }
+        "shared-blocks" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--shared-blocks'" }
+            }
+            opts.shared_blocks = true
+        }
+        "reverse" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--reverse'" }
+            }
+            opts.reverse = true
+        }
+        "no-colors" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--no-colors'" }
+            }
+            opts.no_colors = true
+        }
+        "force-colors" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--force-colors'" }
+            }
+            opts.force_colors = true
+        }
+        "dim" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--dim'" }
+            }
+            opts.dim = true
+        }
+        "no-percent-bars" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--no-percent-bars'" }
+            }
+            opts.no_percent_bars = true
+        }
+        "bars-on-right" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--bars-on-right'" }
+            }
+            opts.bars_on_right = true
+        }
+        "screen-reader" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--screen-reader'" }
+            }
+            opts.screen_reader = true
+        }
+        "skip-total" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--skip-total'" }
+            }
+            opts.skip_total = true
+        }
+        "filecount" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--filecount'" }
+            }
+            opts.filecount = true
+        }
+        "ignore-hidden" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--ignore-hidden'" }
+            }
+            opts.ignore_hidden = true
+        }
+        "file-types" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--file-types'" }
+            }
+            opts.file_types = true
+        }
+        "no-progress" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--no-progress'" }
+            }
+            opts.no_progress = true
+        }
+        "print-errors" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--print-errors'" }
+            }
+            opts.print_errors = true
+        }
+        "only-dir" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--only-dir'" }
+            }
+            opts.only_dir = true
+        }
+        "only-file" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--only-file'" }
+            }
+            opts.only_file = true
+        }
+        "output-json" => {
+            if inline_val.is_some() {
+                fail DustError.CliUsage { message: "error: unexpected value for '--output-json'" }
+            }
+            opts.output_json = true
+        }
+        "depth" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.depth = .Some(cli_parse_u64(flag_display, v)?)
+        }
+        "threads" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.threads = .Some(cli_parse_u64(flag_display, v)?)
+        }
+        "config" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.config = .Some(v)
+        }
+        "number-of-lines" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.number_of_lines = .Some(cli_parse_u64(flag_display, v)?)
+        }
+        "ignore-directory" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            push_opt_vec(mut opts.ignore_directory, v)
+        }
+        "ignore-all-in-file" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.ignore_all_in_file = .Some(v)
+        }
+        "min-size" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.min_size = .Some(v)
+        }
+        "invert-filter" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            push_opt_vec(mut opts.invert_filter, v)
+        }
+        "filter" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            push_opt_vec(mut opts.filter, v)
+        }
+        "terminal-width" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.terminal_width = .Some(cli_parse_u64(flag_display, v)?)
+        }
+        "output-format" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.output_format = .Some(cli_parse_output_format(flag_display, v)?)
+        }
+        "stack-size" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.stack_size = .Some(cli_parse_u64(flag_display, v)?)
+        }
+        "mtime" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, true)?
+            }
+            opts.mtime = .Some(v)
+        }
+        "atime" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, true)?
+            }
+            opts.atime = .Some(v)
+        }
+        "ctime" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, true)?
+            }
+            opts.ctime = .Some(v)
+        }
+        "files0-from" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.files0_from = .Some(v)
+        }
+        "files-from" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.files_from = .Some(v)
+        }
+        "collapse" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            push_opt_vec(mut opts.collapse, v)
+        }
+        "filetime" => {
+            let v = match inline_val {
+                .Some(s) => s.clone()
+                .None => take_next_value(args, mut idx, flag_display, false)?
+            }
+            opts.filetime = .Some(cli_parse_filetime(flag_display, v)?)
+        }
+        _ => fail DustError.CliUsage { message: "error: unexpected argument '--${name}' found" }
+    }
+    .None
+}
+
+fn take_short_value(
+    cluster: str,
+    pos: u64,
+    args: [str],
+    mut idx: u64,
+    flag: str,
+    allow_hyphen: bool,
+) -> str fails { DustError } {
+    if pos + 1u64 < cluster.len() {
+        return cluster[pos + 1u64..cluster.len()].clone()
+    }
+    take_next_value(args, mut idx, flag, allow_hyphen)?
+}
+
+fn apply_short_cluster(
+    cluster: str,
+    args: [str],
+    mut idx: u64,
+    mut opts: CliOptions,
+) -> Option<CliAction> fails { DustError } {
+    let pos: u64 = 0u64
+    while pos < cluster.len() {
+        let ch = cluster.byte(pos)
+        if ch == 'h' {
+            return .Some(CliAction.Help { text: HELP_TEXT })
+        } else if ch == 'V' {
+            return .Some(CliAction.Version { text: VERSION_TEXT })
+        } else if ch == 'p' {
+            opts.full_paths = true
+        } else if ch == 'L' {
+            opts.dereference_links = true
+        } else if ch == 'x' {
+            opts.limit_filesystem = true
+        } else if ch == 's' {
+            opts.apparent_size = true
+        } else if ch == 'r' {
+            opts.reverse = true
+        } else if ch == 'c' {
+            opts.no_colors = true
+        } else if ch == 'C' {
+            opts.force_colors = true
+        } else if ch == 'b' {
+            opts.no_percent_bars = true
+        } else if ch == 'B' {
+            opts.bars_on_right = true
+        } else if ch == 'R' {
+            opts.screen_reader = true
+        } else if ch == 'f' {
+            opts.filecount = true
+        } else if ch == 'i' {
+            opts.ignore_hidden = true
+        } else if ch == 't' {
+            opts.file_types = true
+        } else if ch == 'P' {
+            opts.no_progress = true
+        } else if ch == 'D' {
+            opts.only_dir = true
+        } else if ch == 'F' {
+            opts.only_file = true
+        } else if ch == 'j' {
+            opts.output_json = true
+        } else if ch == 'd' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-d", false)?
+            opts.depth = .Some(cli_parse_u64("-d", v)?)
+            return .None
+        } else if ch == 'T' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-T", false)?
+            opts.threads = .Some(cli_parse_u64("-T", v)?)
+            return .None
+        } else if ch == 'n' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-n", false)?
+            opts.number_of_lines = .Some(cli_parse_u64("-n", v)?)
+            return .None
+        } else if ch == 'X' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-X", false)?
+            push_opt_vec(mut opts.ignore_directory, v)
+            return .None
+        } else if ch == 'I' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-I", false)?
+            opts.ignore_all_in_file = .Some(v)
+            return .None
+        } else if ch == 'z' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-z", false)?
+            opts.min_size = .Some(v)
+            return .None
+        } else if ch == 'v' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-v", false)?
+            push_opt_vec(mut opts.invert_filter, v)
+            return .None
+        } else if ch == 'e' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-e", false)?
+            push_opt_vec(mut opts.filter, v)
+            return .None
+        } else if ch == 'w' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-w", false)?
+            opts.terminal_width = .Some(cli_parse_u64("-w", v)?)
+            return .None
+        } else if ch == 'o' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-o", false)?
+            opts.output_format = .Some(cli_parse_output_format("-o", v)?)
+            return .None
+        } else if ch == 'S' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-S", false)?
+            opts.stack_size = .Some(cli_parse_u64("-S", v)?)
+            return .None
+        } else if ch == 'M' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-M", true)?
+            opts.mtime = .Some(v)
+            return .None
+        } else if ch == 'A' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-A", true)?
+            opts.atime = .Some(v)
+            return .None
+        } else if ch == 'y' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-y", true)?
+            opts.ctime = .Some(v)
+            return .None
+        } else if ch == 'm' {
+            let v = take_short_value(cluster, pos, args, mut idx, "-m", false)?
+            opts.filetime = .Some(cli_parse_filetime("-m", v)?)
+            return .None
+        } else {
+            let bad = if cluster.is_char_boundary(pos) && cluster.is_char_boundary(pos + 1u64) {
+                cluster[pos..pos + 1u64].clone()
+            } else {
+                "?"
+            }
+            fail DustError.CliUsage { message: "error: unexpected argument '-${bad}' found" }
+        }
+        pos += 1u64
+    }
+    .None
+}
+
 /// Parses command-line arguments (excluding `argv[0]`) into a `CliAction`.
 ///
-/// Fails with `DustError.CliUsage` on unknown flags, missing values, or flag conflicts.
+/// Fails with `DustError.CliUsage` on unknown flags, missing values, invalid values,
+/// or conflicting flags.
 pub fn parse_args(args: [str]) -> CliAction fails { DustError } {
-    if args.len() > 0u64 && (args[0] == "-h" || args[0] == "--help") {
-        return CliAction.Help { text: "Usage: dustblood [OPTIONS] [PATH]...\n" }
+    let opts = CliOptions {}
+    let positional_only = false
+    let idx: u64 = 0u64
+
+    while idx < args.len() {
+        let arg = args[idx]
+        if positional_only {
+            push_opt_vec(mut opts.params, arg)
+            idx += 1u64
+            continue
+        }
+
+        if arg == "--" {
+            positional_only = true
+            idx += 1u64
+            continue
+        }
+
+        if arg.starts_with("--") && arg.len() > 2u64 {
+            let rest = arg[2u64..arg.len()].clone()
+            let eq_pos = try rest.find("=")
+            let (name, inline_val): (str, Option<str>) = match eq_pos {
+                .Ok(p) => (rest[0u64..p].clone(), .Some(rest[p + 1u64..rest.len()].clone()))
+                .Err(_) => (rest, .None)
+            }
+            let early = apply_long_option(name, inline_val, args, mut idx, mut opts)?
+            if early is .Some(action) {
+                return action
+            }
+            idx += 1u64
+            continue
+        }
+
+        if arg.starts_with("-") && arg.len() > 1u64 {
+            let cluster = arg[1u64..arg.len()].clone()
+            let early = apply_short_cluster(cluster, args, mut idx, mut opts)?
+            if early is .Some(action) {
+                return action
+            }
+            idx += 1u64
+            continue
+        }
+
+        push_opt_vec(mut opts.params, arg)
+        idx += 1u64
     }
-    if args.len() > 0u64 && (args[0] == "-V" || args[0] == "--version") {
-        return CliAction.Version { text: "dustblood 0.1.0\n" }
-    }
-    CliAction.Run { options: CliOptions {} }
+
+    validate_conflicts(opts)?
+    CliAction.Run { options: move opts }
 }

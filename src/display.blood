@@ -18,19 +18,575 @@ pub struct DisplayOptions {
     pub ls_colors_env: Option<str> = .None,
 }
 
+priv struct RenderContext {
+    short_paths: bool,
+    is_reversed: bool,
+    colors_on: bool,
+    dim: bool,
+    by_filecount: bool,
+    by_filetime: Option<FileTimeKind>,
+    is_screen_reader: bool,
+    output_format: OutputFormat,
+    bars_on_right: bool,
+    utc_offset_secs: i64,
+    left_width: u64,
+    base_size: u64,
+    longest_name_width: u64,
+    ls_colors: LsColors,
+}
+
 /// Renders `root` as a formatted tree string (including bars, colors, or screen-reader layout).
 pub fn render_tree(root: DisplayNode, opts: DisplayOptions) -> str {
-    let size_str = human_readable_number(root.size, opts.output_format)
-    "${size_str} ${root.name}\n"
+    let left_width = if opts.by_filecount {
+        char_count(format_with_commas(root.size))
+    } else if opts.by_filetime is .Some(_) {
+        19u64
+    } else {
+        find_biggest_size_str(root, opts.output_format)
+    }
+
+    let allowed_width = if opts.terminal_width > left_width + 2u64 {
+        opts.terminal_width - left_width - 2u64
+    } else {
+        0u64
+    }
+
+    let longest_name_width = find_longest_dir_name(root, 3u64, allowed_width, opts)
+
+    let max_bar_length = if opts.no_bars || longest_name_width + 7u64 >= allowed_width {
+        0u64
+    } else {
+        allowed_width - longest_name_width - 7u64
+    }
+
+    let first_bar_cells = Vec.filled(max_bar_length, 0u8)
+    let ls_colors = resolve_ls_colors(opts.ls_colors_env)
+
+    let ctx = RenderContext {
+        short_paths: opts.short_paths,
+        is_reversed: opts.is_reversed,
+        colors_on: opts.colors_on,
+        dim: opts.dim,
+        by_filecount: opts.by_filecount,
+        by_filetime: opts.by_filetime,
+        is_screen_reader: opts.is_screen_reader,
+        output_format: opts.output_format,
+        bars_on_right: opts.bars_on_right,
+        utc_offset_secs: opts.utc_offset_secs,
+        left_width: left_width,
+        base_size: root.size,
+        longest_name_width: longest_name_width,
+        ls_colors: ls_colors,
+    }
+
+    let out = ""
+
+    if !opts.skip_total {
+        render_node_into(root, "", first_bar_cells, true, true, ctx, mut out)
+    } else {
+        let num_siblings = root.children.len()
+        for count in 0..num_siblings {
+            let child_idx = if ctx.is_reversed {
+                num_siblings - 1u64 - count
+            } else {
+                count
+            }
+            let is_big = is_biggest_sibling(ctx.is_reversed, count, num_siblings)
+            let is_last = is_last_sibling(ctx.is_reversed, count, num_siblings)
+            render_node_into(
+                root.children[child_idx],
+                "",
+                first_bar_cells,
+                is_big,
+                is_last,
+                ctx,
+                mut out,
+            )
+        }
+    }
+
+    out
 }
 
 /// Renders `root` as a JSON string (`-j` / `--output-json`).
 pub fn render_json(root: DisplayNode, opts: DisplayOptions) -> str {
-    let size_str = human_readable_number(root.size, opts.output_format)
-    "{\"size\":\"${size_str}\",\"name\":\"${root.name}\",\"children\":[]}\n"
+    let w = std.json.Writer.new()
+    write_json_node(root, opts, mut w)
+    w.newline()
+    std.json.Writer.finish(move w)
 }
 
 /// Formats accumulated `RuntimeErrors` for stderr output.
-pub fn format_errors(_errors: RuntimeErrors, _print_errors: bool) -> str {
-    ""
+pub fn format_errors(errors: RuntimeErrors, print_errors: bool) -> str {
+    let out = ""
+    if !errors.file_not_found.is_empty() {
+        out.push("No such file or directory: ")
+        out.push(join_set_sorted(errors.file_not_found))
+        out.push("\n")
+    }
+    if !errors.no_permissions.is_empty() {
+        if print_errors {
+            out.push("Did not have permissions for directories: ")
+            out.push(join_set_sorted(errors.no_permissions))
+            out.push("\n")
+        } else {
+            out.push("Did not have permissions for all directories (add --print-errors to see errors)\n")
+        }
+    }
+    if !errors.unknown_error.is_empty() {
+        out.push("Unknown Error: ")
+        out.push(join_set_sorted(errors.unknown_error))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn write_json_node(node: DisplayNode, opts: DisplayOptions, mut w: std.json.Writer) {
+    let size_str = if opts.by_filecount {
+        "${node.size}"
+    } else if opts.by_filetime is .Some(_) {
+        format_filetime_iso(node.size.to_i64(), opts.utc_offset_secs)
+    } else {
+        human_readable_number(node.size, opts.output_format)
+    }
+    w.begin_object()
+    w.field_str("size", size_str)
+    w.field_str("name", node.name)
+    w.key("children")
+    w.begin_array()
+    for i in 0..node.children.len() {
+        write_json_node(node.children[i], opts, mut w)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn join_set_sorted(s: Set<str>) -> str {
+    let items: Vec<str> = []
+    let view = s.items_view()
+    for i in 0..view.len() {
+        items.push(view[i].clone())
+    }
+    items.sort()
+    std.text.join(items, ", ")
+}
+
+priv fn render_node_into(
+    node: DisplayNode,
+    parent_indent: str,
+    parent_bar_cells: [u8],
+    is_biggest: bool,
+    is_last: bool,
+    ctx: RenderContext,
+    mut out: str,
+) {
+    let has_children = !node.children.is_empty()
+    let tree_chars = get_tree_chars(ctx.is_reversed, is_last, has_children)
+    let indent = "${parent_indent}${tree_chars}"
+    let indent_chars = char_count(indent)
+    let level = if indent_chars >= 3u64 {
+        ((indent_chars - 1u64) / 2u64) - 1u64
+    } else {
+        0u64
+    }
+
+    let next_bar_cells: Vec<u8> = if ctx.is_screen_reader {
+        []
+    } else {
+        generate_bar_cells(parent_bar_cells, node, level, ctx)
+    }
+
+    let bar_text = if ctx.is_screen_reader {
+        "${level}"
+    } else {
+        render_bar_cells(next_bar_cells)
+    }
+
+    let line = format_line(node, indent, bar_text, is_biggest, ctx)
+
+    if !ctx.is_reversed {
+        out.push(line)
+        out.push("\n")
+    }
+
+    let child_indent = clean_indentation(indent)
+    let num_siblings = node.children.len()
+    for count in 0..num_siblings {
+        let child_idx = if ctx.is_reversed {
+            num_siblings - 1u64 - count
+        } else {
+            count
+        }
+        let child_big = is_biggest_sibling(ctx.is_reversed, count, num_siblings)
+        let child_last = is_last_sibling(ctx.is_reversed, count, num_siblings)
+        render_node_into(
+            node.children[child_idx],
+            child_indent,
+            next_bar_cells,
+            child_big,
+            child_last,
+            ctx,
+            mut out,
+        )
+    }
+
+    if ctx.is_reversed {
+        out.push(line)
+        out.push("\n")
+    }
+}
+
+priv fn get_tree_chars(is_reversed: bool, was_i_last: bool, has_children: bool) -> str {
+    if is_reversed {
+        if was_i_last {
+            if has_children { "┌─┴" } else { "┌──" }
+        } else {
+            if has_children { "├─┴" } else { "├──" }
+        }
+    } else {
+        if was_i_last {
+            if has_children { "└─┬" } else { "└──" }
+        } else {
+            if has_children { "├─┬" } else { "├──" }
+        }
+    }
+}
+
+priv fn is_biggest_sibling(is_reversed: bool, count: u64, num_siblings: u64) -> bool {
+    if num_siblings == 0u64 {
+        return false
+    }
+    if is_reversed {
+        count == num_siblings - 1u64
+    } else {
+        count == 0u64
+    }
+}
+
+priv fn is_last_sibling(is_reversed: bool, count: u64, num_siblings: u64) -> bool {
+    if num_siblings == 0u64 {
+        return true
+    }
+    if is_reversed {
+        count == 0u64
+    } else {
+        count == num_siblings - 1u64
+    }
+}
+
+priv fn clean_indentation(s: str) -> str {
+    let r = s.replace("┌─┴", "  ")
+    let r2 = r.replace("┌──", "  ")
+    let r3 = r2.replace("├─┴", "│ ")
+    let r4 = r3.replace("─┴", " ")
+    let r5 = r4.replace("└─┬", "  ")
+    let r6 = r5.replace("└──", "  ")
+    let r7 = r6.replace("├─┬", "│ ")
+    let r8 = r7.replace("─┬", " ")
+    r8.replace("├──", "│ ")
+}
+
+priv fn char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let d = std.text.decode_char(s, at)
+        count += 1u64
+        at += d.len
+    }
+    count
+}
+
+priv fn repeat_spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn percent_size(size: u64, base_size: u64) -> f64 {
+    if base_size == 0u64 || size == 0u64 {
+        return 0.0
+    }
+    size.to_f64() / base_size.to_f64()
+}
+
+priv fn format_percent(size: u64, base_size: u64) -> str {
+    let pct = percent_size(size, base_size) * 100.0
+    let floored = pct.to_u64()
+    let frac = pct - floored.to_f64()
+    let rounded = if frac > 0.5 {
+        floored + 1u64
+    } else if frac < 0.5 {
+        floored
+    } else {
+        if floored % 2u64 == 1u64 { floored + 1u64 } else { floored }
+    }
+    let s = "${rounded}%"
+    if s.len() < 4u64 {
+        "${repeat_spaces(4u64 - s.len())}${s}"
+    } else {
+        s
+    }
+}
+
+priv fn generate_bar_cells(
+    parent_cells: [u8],
+    node: DisplayNode,
+    level: u64,
+    ctx: RenderContext,
+) -> Vec<u8> {
+    let chars_in_bar = parent_cells.len()
+    if chars_in_bar == 0u64 {
+        return []
+    }
+    let num_bars = (chars_in_bar.to_f64() * percent_size(node.size, ctx.base_size)).to_i64()
+    let num_not_my_bar = chars_in_bar.to_i64() - num_bars
+    let clamped = std.num.clamp(level, 1u64, 4u64)
+    let shade: u8 = (5u64 - clamped).to_u8()
+
+    let result = Vec.filled(chars_in_bar, 0u8)
+    if ctx.bars_on_right {
+        for i in 0..chars_in_bar {
+            num_not_my_bar -= 1i64
+            let cell = parent_cells[i]
+            if num_not_my_bar <= 0i64 {
+                result[i] = 0u8
+            } else if cell == 0u8 {
+                result[i] = shade
+            } else {
+                result[i] = cell
+            }
+        }
+    } else {
+        for k in 0..chars_in_bar {
+            let pos = chars_in_bar - 1u64 - k
+            num_not_my_bar -= 1i64
+            let cell = parent_cells[pos]
+            if num_not_my_bar <= 0i64 {
+                result[pos] = 0u8
+            } else if cell == 0u8 {
+                result[pos] = shade
+            } else {
+                result[pos] = cell
+            }
+        }
+    }
+    result
+}
+
+priv fn render_bar_cells(cells: [u8]) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        let glyph = match cells[i] {
+            0u8 => "█"
+            1u8 => "▓"
+            2u8 => "▒"
+            3u8 => "░"
+            _ => " "
+        }
+        out.push(glyph)
+    }
+    out
+}
+
+priv fn find_biggest_size_str(node: DisplayNode, fmt: OutputFormat) -> u64 {
+    let mx = char_count(human_readable_number(node.size, fmt))
+    for i in 0..node.children.len() {
+        let child_mx = find_biggest_size_str(node.children[i], fmt)
+        if child_mx > mx {
+            mx = child_mx
+        }
+    }
+    mx
+}
+
+priv fn find_longest_dir_name(
+    node: DisplayNode,
+    indent_width: u64,
+    allowed_width: u64,
+    opts: DisplayOptions,
+) -> u64 {
+    let name = printable_name(node.name, opts.short_paths)
+    let name_w = display_width(name)
+    let longest = if opts.is_screen_reader {
+        name_w + 1u64
+    } else {
+        std.num.min(name_w + 1u64 + indent_width, allowed_width)
+    }
+    for i in 0..node.children.len() {
+        let child_longest = find_longest_dir_name(
+            node.children[i],
+            indent_width + 2u64,
+            allowed_width,
+            opts,
+        )
+        if child_longest > longest {
+            longest = child_longest
+        }
+    }
+    longest
+}
+
+priv fn format_size_col(node: DisplayNode, is_biggest: bool, ctx: RenderContext) -> str {
+    let raw = if ctx.by_filecount {
+        format_with_commas(node.size)
+    } else if ctx.by_filetime is .Some(_) {
+        format_filetime_iso(node.size.to_i64(), ctx.utc_offset_secs)
+    } else {
+        human_readable_number(node.size, ctx.output_format)
+    }
+    let raw_len = char_count(raw)
+    let pad = if ctx.left_width > raw_len {
+        repeat_spaces(ctx.left_width - raw_len)
+    } else {
+        ""
+    }
+    let padded = "${pad}${raw}"
+    if is_biggest && ctx.colors_on {
+        ansi_red(padded)
+    } else {
+        padded
+    }
+}
+
+priv fn pad_filename(node: DisplayNode, indent: str, ctx: RenderContext) -> str {
+    let name = printable_name(node.name, ctx.short_paths)
+    let indent_and_name = "${indent} ${name}"
+    let width = display_width(indent_and_name)
+    let pad = if ctx.longest_name_width > width {
+        repeat_spaces(ctx.longest_name_width - width)
+    } else {
+        ""
+    }
+    "${name}${pad}"
+}
+
+priv fn trim_filename(node: DisplayNode, indent: str, ctx: RenderContext) -> str {
+    let name_in = printable_name(node.name, ctx.short_paths).clone()
+    let indent_w = display_width(indent)
+    if ctx.longest_name_width < indent_w + 2u64 {
+        return name_in
+    }
+    let max_size = ctx.longest_name_width - indent_w
+    truncate_to_width(name_in, max_size)
+}
+
+priv fn format_line(
+    node: DisplayNode,
+    indent: str,
+    bar_text: str,
+    is_biggest: bool,
+    ctx: RenderContext,
+) -> str {
+    let pretty_size = format_size_col(node, is_biggest, ctx)
+
+    if ctx.is_screen_reader {
+        let pct = format_percent(node.size, ctx.base_size)
+        let padded_name = pad_filename(node, "", ctx)
+        let pretty_name = style_name(node, padded_name, ctx)
+        return "${pretty_name} ${bar_text} ${pretty_size} ${pct}"
+    }
+
+    let name_and_padding = if !bar_text.is_empty() {
+        pad_filename(node, indent, ctx)
+    } else {
+        trim_filename(node, indent, ctx)
+    }
+    let pretty_name = style_name(node, name_and_padding, ctx)
+
+    if ctx.by_filetime is .Some(_) {
+        return "${pretty_size} ${indent}${pretty_name}"
+    }
+
+    if !bar_text.is_empty() {
+        let pct = format_percent(node.size, ctx.base_size)
+        let colored_bar = if ctx.dim {
+            ansi_dark_gray(bar_text)
+        } else {
+            bar_text
+        }
+        return "${pretty_size} ${indent} ${pretty_name}│${colored_bar} │ ${pct}"
+    }
+
+    "${pretty_size} ${indent} ${pretty_name}"
+}
+
+priv fn resolve_ls_colors(env_opt: Option<str>) -> LsColors {
+    let raw = match env_opt {
+        .Some(v) => v
+        .None => return ls_colors_default()
+    }
+    if raw.is_empty() {
+        return ls_colors_default()
+    }
+    let parsed = parse_ls_colors(env_opt)
+    if parsed.dir.is_empty() && !has_explicit_key(raw, "di") {
+        parsed.dir = "01;34"
+    }
+    parsed
+}
+
+priv fn has_explicit_key(raw: str, target_key: str) -> bool {
+    let parts = raw.split(":")
+    for part in parts {
+        let eq_pos = try { part.find("=")? } catch {
+            NotFound => continue
+        }
+        if part[0u64..eq_pos] == target_key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn normalize_sgr(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let parts = raw.split(";")
+    let cleaned: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = strip_leading_zeros(parts[i])
+        if !p.is_empty() && p != "0" {
+            cleaned.push(p.clone())
+        }
+    }
+    if cleaned.is_empty() {
+        return ""
+    }
+    std.text.join(cleaned, ";")
+}
+
+priv fn strip_leading_zeros(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    let idx: u64 = 0u64
+    while idx + 1u64 < n && s.byte(idx) == 48u8 {
+        idx += 1u64
+    }
+    s[idx..n].clone()
+}
+
+priv fn style_name(node: DisplayNode, text: str, ctx: RenderContext) -> str {
+    if !ctx.colors_on {
+        return text.clone()
+    }
+    if node.name == "(total)" || node.name == "(others)" || node.name == "(no extension)" {
+        return text.clone()
+    }
+    let is_dir = !node.children.is_empty()
+    let raw_sgr = match ls_color_code_for(ctx.ls_colors, node.name, is_dir, false) {
+        .Some(v) => v
+        .None => return text.clone()
+    }
+    let sgr = normalize_sgr(raw_sgr)
+    if sgr.is_empty() {
+        return text.clone()
+    }
+    ansi_wrap(sgr, text)
 }

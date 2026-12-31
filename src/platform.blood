@@ -7,23 +7,332 @@ pub struct TermSize {
     pub height: u64,
 }
 
+/// Categorized directory listing and stat error for `walker`.
+@derive(std.Eq, std.Show)
+pub enum DirListError {
+    PermissionDenied,
+    NotFound,
+    Interrupted,
+    Other { code: i32, message: str },
+}
+
+/// One directory entry returned by `list_dir_entries`.
+@derive(std.Eq, std.Show)
+pub struct RawDirEntry {
+    pub name: str,
+    pub raw_name: Vec<u8>,
+    pub kind: std.sys.FileKind,
+    pub ino: u64,
+}
+
+/// Computes allocated disk size from `file_size`, 512-byte `blocks_512`, and filesystem `blksize`,
+/// applying `dust`'s NTFS pre-allocation cap (`target + blksize * 65536`).
+pub fn allocated_size_with_ntfs_cap(file_size: u64, blocks_512: u64, blksize: u64) -> u64 {
+    let bs = if blksize == 0u64 { 4096u64 } else { blksize }
+    let target_size = if file_size == 0u64 {
+        0u64
+    } else {
+        let blocks_needed = ((file_size - 1u64) / bs) + 1u64
+        if blocks_needed > std.u64.MAX / bs {
+            std.u64.MAX
+        } else {
+            blocks_needed * bs
+        }
+    }
+    let reported_size = if blocks_512 > std.u64.MAX / 512u64 {
+        std.u64.MAX
+    } else {
+        blocks_512 * 512u64
+    }
+    let pre_alloc = if bs > std.u64.MAX / 65536u64 {
+        std.u64.MAX
+    } else {
+        bs * 65536u64
+    }
+    let max_size = if target_size > std.u64.MAX - pre_alloc {
+        std.u64.MAX
+    } else {
+        target_size + pre_alloc
+    }
+    if reported_size > max_size {
+        target_size
+    } else {
+        reported_size
+    }
+}
+
+fn stat_blksize(st: std.sys.CStat) -> u64 {
+    if std.os.linux() {
+        let raw = st.words[7]
+        if raw > 0i64 {
+            let v = raw.to_u64()
+            if v <= 67108864u64 {
+                return v
+            }
+            let lo = v & 0xffff_ffffu64
+            if lo > 0u64 {
+                return lo
+            }
+        }
+    }
+    4096u64
+}
+
+fn map_errno(err: std.os.Errno) -> DirListError {
+    if err.code == std.os.EACCES || err.code == std.os.EPERM || err.code == std.os.EINVAL {
+        return DirListError.PermissionDenied
+    }
+    if err.code == std.os.ENOENT || err.code == std.os.ENOTDIR {
+        return DirListError.NotFound
+    }
+    if err.code == std.os.EINTR {
+        return DirListError.Interrupted
+    }
+    DirListError.Other {
+        code: err.code,
+        message: err.message(),
+    }
+}
+
+fn entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool) -> EntryMeta {
+    let meta = std.sys.stat_meta(st)
+    let file_size = std.num.max(0i64, std.sys.stat_size(st)).to_u64()
+    let size = if use_apparent_size {
+        file_size
+    } else {
+        let blocks = std.num.max(0i64, std.sys.stat_blocks(st)).to_u64()
+        allocated_size_with_ntfs_cap(file_size, blocks, stat_blksize(st))
+    }
+    let mtime = std.sys.stat_mtime(st).sec
+    let atime = std.sys.stat_atime(st).sec
+    let ctime = std.sys.stat_ctime(st).sec
+    let ino = std.sys.stat_ino(st)
+    let dev = std.sys.stat_dev(st)
+    let is_dir = meta.kind == std.sys.FileKind.Dir
+    let is_file = meta.kind == std.sys.FileKind.File
+    let is_symlink = meta.kind == std.sys.FileKind.Symlink
+    EntryMeta {
+        size,
+        inode_device: .Some(InodeDevice { ino, dev }),
+        times: FileTimes { mtime, atime, ctime },
+        is_dir,
+        is_file,
+        is_symlink,
+    }
+}
+
+/// Queries POSIX `stat`/`lstat` metadata for raw OS-byte `path`.
+///
+/// Uses `st_blocks * 512` (with NTFS pre-allocation cap) unless `use_apparent_size` is true.
+/// Fails with `DirListError` when the entry cannot be stat'd.
+pub fn stat_entry_bytes_with_error(path: [u8], use_apparent_size: bool, follow_links: bool) -> EntryMeta needs { std.os.Libc } fails { DirListError } {
+    let st = if follow_links {
+        std.os.stat_bytes(path) catch { err => fail map_errno(err) }
+    } else {
+        std.os.lstat_bytes(path) catch { err => fail map_errno(err) }
+    }
+    entry_meta_from_cstat(st, use_apparent_size)
+}
+
+/// Queries POSIX `stat`/`lstat` metadata for `path`, surfacing categorized errors.
+pub fn stat_entry_with_error(path: str, use_apparent_size: bool, follow_links: bool) -> EntryMeta needs { std.os.Libc } fails { DirListError } {
+    stat_entry_bytes_with_error(std.bytes.of_str(path), use_apparent_size, follow_links)?
+}
+
 /// Queries POSIX `stat`/`lstat` metadata for `path`.
 ///
 /// Uses `st_blocks * 512` (with NTFS pre-allocation cap) unless `use_apparent_size` is true.
 /// Returns `.None` when the entry cannot be stat'd.
-pub fn stat_entry(_path: str, _use_apparent_size: bool, _follow_links: bool) -> Option<EntryMeta> needs { std.os.Libc } {
-    .None
+pub fn stat_entry(path: str, use_apparent_size: bool, follow_links: bool) -> Option<EntryMeta> needs { std.os.Libc } {
+    match try stat_entry_with_error(path, use_apparent_size, follow_links) {
+        .Ok(m) => .Some(m)
+        .Err(_) => .None
+    }
+}
+
+/// Queries POSIX `stat`/`lstat` metadata for raw OS-byte `path`, returning `.None` on error.
+pub fn stat_entry_bytes(path: [u8], use_apparent_size: bool, follow_links: bool) -> Option<EntryMeta> needs { std.os.Libc } {
+    match try stat_entry_bytes_with_error(path, use_apparent_size, follow_links) {
+        .Ok(m) => .Some(m)
+        .Err(_) => .None
+    }
+}
+
+/// Returns true if `path` itself is a symbolic link (`lstat`).
+pub fn is_symlink_path(path: str) -> bool needs { std.os.Libc } {
+    let st = std.os.lstat_bytes(std.bytes.of_str(path)) catch {
+        std.os.Errno { .. } => return false
+    }
+    std.sys.stat_meta(st).kind == std.sys.FileKind.Symlink
+}
+
+/// Reads the target of symbolic link `path`.
+pub fn read_link_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_link(path)?
+}
+
+/// Decodes arbitrary OS bytes to UTF-8, replacing invalid byte sequences with U+FFFD.
+pub fn decode_utf8_lossy(raw: [u8]) -> str {
+    match try std.text.from_utf8_slice(raw) {
+        .Ok(s) => return s
+        .Err(_) => ()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 && i + 1u64 < n && (raw[i + 1u64] & 0xC0u8) == 0x80u8 {
+            out.push_byte(b0)
+            out.push_byte(raw[i + 1u64])
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && i + 2u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            let valid1 = if b0 == 0xE0u8 {
+                b1 >= 0xA0u8 && b1 <= 0xBFu8
+            } else if b0 == 0xEDu8 {
+                b1 >= 0x80u8 && b1 <= 0x9Fu8
+            } else {
+                (b1 & 0xC0u8) == 0x80u8
+            }
+            if valid1 && (b2 & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                i += 3u64
+            } else {
+                out.push_str("\u{FFFD}")
+                i += 1u64
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && i + 3u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            let b3 = raw[i + 3u64]
+            let valid1 = if b0 == 0xF0u8 {
+                b1 >= 0x90u8 && b1 <= 0xBFu8
+            } else if b0 == 0xF4u8 {
+                b1 >= 0x80u8 && b1 <= 0x8Fu8
+            } else {
+                (b1 & 0xC0u8) == 0x80u8
+            }
+            if valid1 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                out.push_byte(b3)
+                i += 4u64
+            } else {
+                out.push_str("\u{FFFD}")
+                i += 1u64
+            }
+        } else {
+            out.push_str("\u{FFFD}")
+            i += 1u64
+        }
+    }
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => "\u{FFFD}"
+    }
+}
+
+fn kind_from_dtype(dtype: u8) -> std.sys.FileKind {
+    if dtype == 4u8 {
+        return std.sys.FileKind.Dir
+    }
+    if dtype == 8u8 {
+        return std.sys.FileKind.File
+    }
+    if dtype == 10u8 {
+        return std.sys.FileKind.Symlink
+    }
+    std.sys.FileKind.Other
+}
+
+/// Lists entries of directory `path` via `DirFd` + `DirCursor` (`getdents64`) with EINTR retry.
+///
+/// Preserves exact OS bytes in `raw_name` and lossy UTF-8 in `name`. Skips `.` and `..`.
+pub fn list_dir_entries(path: str) -> Vec<RawDirEntry> needs { std.os.Libc } fails { DirListError } {
+    let raw_path = std.bytes.of_str(path)
+    let retries: u64 = 0u64
+    while retries < 64u64 {
+        let dir = std.os.DirFd.open_dir_bytes(raw_path) catch {
+            err => {
+                if err.code == std.os.EINTR {
+                    retries += 1u64
+                    continue
+                }
+                fail map_errno(err)
+            }
+        }
+        let entries: Vec<RawDirEntry> = []
+        let buf = std.bytes.Bytes.with_capacity(32768u64)
+        let cur = std.os.DirCursor.new()
+        let interrupted = false
+        while true {
+            let next_opt = cur.next(dir, mut buf, 32768u64) catch {
+                err => {
+                    if err.code == std.os.EINTR {
+                        interrupted = true
+                        break
+                    }
+                    dir.close_quiet()
+                    fail map_errno(err)
+                }
+            }
+            let .Some(ent) = next_opt else { break }
+            let slice = buf.view_of()[ent.name_off..ent.name_off + ent.name_len]
+            let raw_name = slice.to_vec()
+            let name = decode_utf8_lossy(slice)
+            entries.push(RawDirEntry {
+                name,
+                raw_name,
+                kind: kind_from_dtype(ent.dtype),
+                ino: ent.ino,
+            })
+        }
+        dir.close_quiet()
+        if interrupted {
+            retries += 1u64
+            continue
+        }
+        return entries
+    }
+    fail DirListError.Interrupted
 }
 
 /// Resolves an absolute path to its canonical physical path; returns relative paths unchanged.
+/// Falls back to the original path if canonicalization fails.
 pub fn canonicalize_if_absolute(path: str) -> str needs { std.os.Libc } {
-    path.clone()
+    if !std.path.is_abs_in(std.path.host_flavor(), path) {
+        return path.clone()
+    }
+    std.os.physical_path(path) catch {
+        std.os.Errno { .. } => path.clone()
+    }
 }
 
 /// Returns the terminal dimensions via `TIOCGWINSZ`, or `.None` when stdout is not a TTY.
 pub fn terminal_size() -> Option<TermSize> needs { std.os.Libc } {
-    let ws = std.os.term_winsize(1i32) catch { std.os.Errno { .. } => return .None }
+    let ws = std.os.term_winsize(1i32) catch {
+        std.os.Errno { .. } => return .None
+    }
+    if ws.cols == 0u16 && ws.rows == 0u16 {
+        return .None
+    }
     .Some(TermSize { width: ws.cols.to_u64(), height: ws.rows.to_u64() })
+}
+
+/// Returns the detected terminal width in columns, falling back to `80` when not a TTY.
+pub fn terminal_width() -> u64 needs { std.os.Libc } {
+    match terminal_size() {
+        .Some(ts) => if ts.width > 0u64 { ts.width } else { 80u64 }
+        .None => 80u64
+    }
 }
 
 /// Returns whether stdout (fd 1) refers to a terminal.
@@ -31,12 +340,32 @@ pub fn is_stdout_tty() -> bool needs { std.sys.Stdio } {
     std.sys.Stdio.is_tty(1i32)
 }
 
-/// Returns the local timezone's UTC offset in seconds.
-pub fn local_utc_offset_secs() -> i64 needs { std.sys.Clock } {
-    0i64
+fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+        q - 1i64
+    } else {
+        q
+    }
 }
 
-/// Returns the Unix epoch timestamp of local midnight (00:00:00 today).
+/// Returns the local timezone's UTC offset in seconds at the current wall-clock instant.
+pub fn local_utc_offset_secs() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.sys.Clock.zone_offset(now) catch {
+        std.sys.IoError { .. } => 0i64
+    }
+}
+
+/// Returns the Unix epoch timestamp (in seconds) of local midnight (00:00:00 today).
 pub fn local_midnight_epoch() -> i64 needs { std.sys.Clock } {
-    0i64
+    let now = std.sys.Clock.wall()
+    let now_secs = floor_div_i64(now.ns, 1_000_000_000i64)
+    let offset = std.sys.Clock.zone_offset(now) catch {
+        std.sys.IoError { .. } => 0i64
+    }
+    let local_secs = now_secs + offset
+    let local_day_start = floor_div_i64(local_secs, 86400i64) * 86400i64
+    local_day_start - offset
 }

@@ -1,5 +1,8 @@
 namespace dustblood
 
+/// Seconds in one calendar day for `-M`/`-A`/`-y` time filters.
+pub const DAY_SECONDS: i64 = 86400i64
+
 /// Divisor and display suffix for a fixed output unit.
 @derive(std.Eq, std.Show)
 pub struct UnitSpec {
@@ -7,34 +10,256 @@ pub struct UnitSpec {
     pub suffix: str,
 }
 
+/// Parsed `LS_COLORS` style rules for file types and filename suffixes.
+@derive(std.Eq, std.Show)
+pub struct LsColors {
+    pub dir: str,
+    pub symlink: str,
+    pub exec: str,
+    pub pipe: str,
+    pub socket: str,
+    pub block_dev: str,
+    pub char_dev: str,
+    pub orphan: str,
+    pub extensions: Map<str, str>,
+}
+
 /// Parses a case-insensitive `--output-format` value (`si`, `b`, `k`/`kib`, `kb`, etc.).
-pub fn output_format_from_str(_s: str) -> Option<OutputFormat> {
-    .None
+pub fn output_format_from_str(s: str) -> Option<OutputFormat> {
+    let lower = std.text.ascii_lower_str(s)
+    match lower {
+        "si" => .Some(OutputFormat.Si)
+        "b" => .Some(OutputFormat.Bytes)
+        "k" | "kib" => .Some(OutputFormat.KiB)
+        "m" | "mib" => .Some(OutputFormat.MiB)
+        "g" | "gib" => .Some(OutputFormat.GiB)
+        "t" | "tib" => .Some(OutputFormat.TiB)
+        "kb" => .Some(OutputFormat.KB)
+        "mb" => .Some(OutputFormat.MB)
+        "gb" => .Some(OutputFormat.GB)
+        "tb" => .Some(OutputFormat.TB)
+        _ => .None
+    }
 }
 
 /// Returns the fixed divisor and suffix for explicit unit formats, or `.None` for auto formats.
-pub fn unit_spec_for(_fmt: OutputFormat) -> Option<UnitSpec> {
-    .None
+pub fn unit_spec_for(fmt: OutputFormat) -> Option<UnitSpec> {
+    match fmt {
+        OutputFormat.AutoIec | OutputFormat.Si => .None
+        OutputFormat.Bytes => .Some(UnitSpec { divisor: 1u64, suffix: "B" })
+        OutputFormat.KiB => .Some(UnitSpec { divisor: 1024u64, suffix: "Ki" })
+        OutputFormat.MiB => .Some(UnitSpec { divisor: 1048576u64, suffix: "Mi" })
+        OutputFormat.GiB => .Some(UnitSpec { divisor: 1073741824u64, suffix: "Gi" })
+        OutputFormat.TiB => .Some(UnitSpec { divisor: 1099511627776u64, suffix: "Ti" })
+        OutputFormat.KB => .Some(UnitSpec { divisor: 1000u64, suffix: "K" })
+        OutputFormat.MB => .Some(UnitSpec { divisor: 1000000u64, suffix: "M" })
+        OutputFormat.GB => .Some(UnitSpec { divisor: 1000000000u64, suffix: "G" })
+        OutputFormat.TB => .Some(UnitSpec { divisor: 1000000000000u64, suffix: "T" })
+    }
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn unit_multiplier_from_suffix(suffix: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(suffix)
+    if lower.is_empty() {
+        return .Some(1u64)
+    }
+    let first = lower.byte(0u64)
+    if first == 98u8 {
+        return .Some(1u64)
+    }
+    let base: u64 = if lower.contains("i") || lower.len() == 1u64 {
+        1024u64
+    } else {
+        1000u64
+    }
+    let power: u64 = match first {
+        107u8 => 1u64
+        109u8 => 2u64
+        103u8 => 3u64
+        116u8 => 4u64
+        112u8 => 5u64
+        _ => return .None
+    }
+    let mult: u64 = 1u64
+    for _ in 0..power {
+        mult = mult * base
+    }
+    .Some(mult)
 }
 
 /// Parses a `--min-size` string such as `40000`, `10M`, `30MB`, or `20KiB` into bytes.
-pub fn parse_min_size(_input: str) -> Option<u64> {
-    .None
+pub fn parse_min_size(input: str) -> Option<u64> {
+    let n = input.len()
+    if n == 0u64 {
+        return .None
+    }
+    let split_at: u64 = 0u64
+    while split_at < n && is_ascii_digit(input.byte(split_at)) {
+        split_at += 1u64
+    }
+    if split_at == 0u64 {
+        return .None
+    }
+    let idx: u64 = split_at
+    while idx < n {
+        if !is_ascii_word(input.byte(idx)) {
+            return .None
+        }
+        idx += 1u64
+    }
+    let digits_str = input[0u64..split_at]
+    let suffix_str = input[split_at..n]
+    let digits = try { std.num.parse_u64(digits_str)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let .Some(mult) = unit_multiplier_from_suffix(suffix_str) else {
+        return .None
+    }
+    if mult == 0u64 {
+        return .None
+    }
+    if digits > std.u64.MAX / mult {
+        return .None
+    }
+    .Some(digits * mult)
+}
+
+/// Parses a `-M`/`-A`/`-y` day-based time filter relative to `current_date_epoch_secs`.
+///
+/// Fails with `DustError.InvalidTimeFilter` if `val` is empty or not a valid integer.
+pub fn parse_time_filter(val: str, current_date_epoch_secs: i64) -> TimeFilter fails { DustError } {
+    if val.is_empty() {
+        fail DustError.InvalidTimeFilter { value: val.clone() }
+    }
+    let first = val.byte(0u64)
+    let num_str = if first == 43u8 {
+        if val.len() == 1u64 {
+            fail DustError.InvalidTimeFilter { value: val.clone() }
+        }
+        val[1u64..val.len()]
+    } else {
+        val
+    }
+    if first == 43u8 && (num_str.byte(0u64) == 45u8 || num_str.byte(0u64) == 43u8) {
+        fail DustError.InvalidTimeFilter { value: val.clone() }
+    }
+    let parsed = try { std.num.parse_i64(num_str)? } catch {
+        std.Malformed { .. } => fail DustError.InvalidTimeFilter { value: val.clone() }
+        std.Overflow { .. } => fail DustError.InvalidTimeFilter { value: val.clone() }
+    }
+    let abs_days = if parsed < 0i64 { 0i64 - parsed } else { parsed }
+    let time = current_date_epoch_secs - abs_days * DAY_SECONDS
+    if first == 43u8 {
+        TimeFilter { op: TimeOp.LessThan, bound_epoch: time - DAY_SECONDS }
+    } else if first == 45u8 {
+        TimeFilter { op: TimeOp.GreaterThan, bound_epoch: time }
+    } else {
+        TimeFilter { op: TimeOp.Equal, bound_epoch: time - DAY_SECONDS }
+    }
+}
+
+fn format_scaled_one_decimal(size: u64, marker: u64, unit: str) -> str {
+    let num = size * 10u64
+    let q = num / marker
+    let r = num % marker
+    let twice_r = r * 2u64
+    let rounded = if twice_r > marker || (twice_r == marker && (q % 2u64 == 1u64)) {
+        q + 1u64
+    } else {
+        q
+    }
+    if rounded >= 100u64 {
+        return "10${unit}"
+    }
+    let whole = rounded / 10u64
+    let frac = rounded % 10u64
+    "${whole}.${frac}${unit}"
 }
 
 /// Formats `size` according to `fmt` (auto IEC/SI or explicit unit).
-pub fn human_readable_number(size: u64, _fmt: OutputFormat) -> str {
+pub fn human_readable_number(size: u64, fmt: OutputFormat) -> str {
+    if unit_spec_for(fmt) is .Some(spec) {
+        let scaled = size / spec.divisor
+        return "${scaled}${spec.suffix}"
+    }
+    let is_si = fmt == OutputFormat.Si
+    let markers: [u64; 5] = if is_si {
+        [1000000000000000u64, 1000000000000u64, 1000000000u64, 1000000u64, 1000u64]
+    } else {
+        [1125899906842624u64, 1099511627776u64, 1073741824u64, 1048576u64, 1024u64]
+    }
+    let units: [str; 5] = if is_si {
+        ["P", "T", "G", "M", "K"]
+    } else {
+        ["Pi", "Ti", "Gi", "Mi", "Ki"]
+    }
+    for i in 0..5u64 {
+        let marker = markers[i]
+        if size >= marker {
+            let u = units[i]
+            if size / marker < 10u64 {
+                return format_scaled_one_decimal(size, marker, u)
+            }
+            let whole = size / marker
+            return "${whole}${u}"
+        }
+    }
     "${size}B"
 }
 
 /// Formats `n` with ASCII comma thousands separators (e.g. `12345` -> `"12,345"`).
 pub fn format_with_commas(n: u64) -> str {
-    "${n}"
+    let digits = "${n}"
+    let len = digits.len()
+    if len <= 3u64 {
+        return digits
+    }
+    let buf = std.bytes.Bytes.with_capacity(len + (len - 1u64) / 3u64)
+    for i in 0..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            buf.push_byte(44u8)
+        }
+        buf.push_byte(digits.byte(i))
+    }
+    try { buf.to_str()? } catch {
+        std.Malformed { .. } => digits
+    }
+}
+
+fn pad2(v: u64) -> str {
+    if v < 10u64 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
 }
 
 /// Formats Unix epoch seconds adjusted by `utc_offset_secs` as `%Y-%m-%dT%H:%M:%S`.
-pub fn format_filetime_iso(_epoch_secs: i64, _utc_offset_secs: i64) -> str {
-    "1970-01-01T00:00:00"
+pub fn format_filetime_iso(epoch_secs: i64, utc_offset_secs: i64) -> str {
+    let shifted = epoch_secs + utc_offset_secs
+    let days = if shifted >= 0i64 {
+        shifted / DAY_SECONDS
+    } else {
+        (shifted - (DAY_SECONDS - 1i64)) / DAY_SECONDS
+    }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        return "1970-01-01T00:00:00"
+    }
+    let rem = (shifted - days * DAY_SECONDS).to_u64()
+    let date_str = std.time.format_date(std.time.civil_from_days(days))
+    let hh = pad2(rem / 3600u64)
+    let mm = pad2((rem % 3600u64) / 60u64)
+    let ss = pad2(rem % 60u64)
+    "${date_str}T${hh}:${mm}:${ss}"
 }
 
 /// Returns the terminal column display width of `s`.
@@ -42,12 +267,209 @@ pub fn display_width(s: str) -> u64 {
     std.text.str_width(s)
 }
 
+fn utf8_char_len(c: std.text.Char) -> u64 {
+    let cp: u32 = c
+    if cp < 128u32 {
+        1u64
+    } else if cp < 2048u32 {
+        2u64
+    } else if cp < 65536u32 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
 /// Truncates `s` to fit within `max_width` terminal columns, appending `".."` if truncated.
-pub fn truncate_to_width(s: str, _max_width: u64) -> str {
-    s.clone()
+pub fn truncate_to_width(s: str, max_width: u64) -> str {
+    if std.text.str_width(s) <= max_width {
+        return s.clone()
+    }
+    if max_width == 0u64 {
+        return ""
+    }
+    if max_width == 1u64 {
+        return "."
+    }
+    if max_width == 2u64 {
+        return ".."
+    }
+    let width_left = max_width - 2u64
+    let byte_end: u64 = 0u64
+    for c in s.chars() {
+        let cw = std.text.char_width(c)
+        if cw > width_left {
+            break
+        }
+        width_left -= cw
+        byte_end += utf8_char_len(c)
+    }
+    let prefix = s[0u64..byte_end]
+    "${prefix}.."
 }
 
 /// Returns the basename of `path` when `short_paths` is true, or the full `path` otherwise.
-pub fn printable_name(path: str, _short_paths: bool) -> str {
-    path.clone()
+pub fn printable_name(path: str, short_paths: bool) -> str {
+    if !short_paths {
+        return path.clone()
+    }
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 1u64 && path.byte(0u64) == 47u8 {
+        return "/"
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..end {
+        if path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(pos) => path[(pos + 1u64)..end]
+        .None => path[0u64..end]
+    }
+}
+
+/// Creates an empty `LsColors` table with no ANSI styles.
+pub fn ls_colors_empty() -> LsColors {
+    LsColors {
+        dir: "",
+        symlink: "",
+        exec: "",
+        pipe: "",
+        socket: "",
+        block_dev: "",
+        char_dev: "",
+        orphan: "",
+        extensions: Map.new(),
+    }
+}
+
+/// Creates the default `LsColors` table used when `LS_COLORS` is unset.
+pub fn ls_colors_default() -> LsColors {
+    LsColors {
+        dir: "01;34",
+        symlink: "01;36",
+        exec: "01;32",
+        pipe: "33",
+        socket: "01;35",
+        block_dev: "01;33",
+        char_dev: "01;33",
+        orphan: "01;31",
+        extensions: Map.new(),
+    }
+}
+
+/// Parses an optional `LS_COLORS` environment variable into an `LsColors` table.
+///
+/// Unset (`.None`) returns GNU defaults; empty string (`.Some("")`) returns an empty table.
+pub fn parse_ls_colors(env_val: Option<str>) -> LsColors {
+    let .Some(raw) = env_val else {
+        return ls_colors_default()
+    }
+    let colors = ls_colors_empty()
+    if raw.is_empty() {
+        return colors
+    }
+    let parts = raw.split(":")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        let eq_pos = try { part.find("=")? } catch {
+            NotFound => continue
+        }
+        let key = part[0u64..eq_pos]
+        let val = part[(eq_pos + 1u64)..part.len()].clone()
+        match key {
+            "di" => colors.dir = val
+            "ln" => colors.symlink = val
+            "ex" => colors.exec = val
+            "pi" => colors.pipe = val
+            "so" => colors.socket = val
+            "bd" => colors.block_dev = val
+            "cd" => colors.char_dev = val
+            "or" => colors.orphan = val
+            _ => {
+                if key.starts_with("*") && key.len() > 1u64 {
+                    let suffix = key[1u64..key.len()].clone()
+                    colors.extensions.insert(move suffix, move val)
+                }
+            }
+        }
+    }
+    colors
+}
+
+/// Returns the ANSI SGR code for a path entry, matching file kind or longest suffix rule.
+pub fn ls_color_code_for(colors: LsColors, name: str, is_dir: bool, is_symlink: bool) -> Option<str> {
+    if is_dir {
+        if !colors.dir.is_empty() {
+            return .Some(colors.dir.clone())
+        }
+        return .None
+    }
+    if is_symlink {
+        if !colors.symlink.is_empty() {
+            return .Some(colors.symlink.clone())
+        }
+        return .None
+    }
+    let best_len: u64 = 0u64
+    let best_val: Option<str> = .None
+    let keys = colors.extensions.keys_view()
+    for k in keys {
+        if k.len() > best_len && name.ends_with(k) {
+            if colors.extensions.lookup(k) is .Some(v) {
+                if !v.is_empty() {
+                    best_len = k.len()
+                    best_val = .Some(v)
+                }
+            }
+        }
+    }
+    best_val
+}
+
+/// Wraps `text` with ANSI SGR escape sequences for `sgr`, or returns `text` unchanged if `sgr` is empty.
+pub fn ansi_wrap(sgr: str, text: str) -> str {
+    if sgr.is_empty() {
+        return text.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(sgr.len() + text.len() + 10u64)
+    buf.push_byte(27u8)
+    buf.push_byte(91u8)
+    buf.push_str(sgr)
+    buf.push_byte(109u8)
+    buf.push_str(text)
+    buf.push_byte(27u8)
+    buf.push_byte(91u8)
+    buf.push_byte(48u8)
+    buf.push_byte(109u8)
+    try { buf.to_str()? } catch {
+        std.Malformed { .. } => text.clone()
+    }
+}
+
+/// Wraps `text` in ANSI red (`\x1b[31m...\x1b[0m`).
+pub fn ansi_red(text: str) -> str {
+    ansi_wrap("31", text)
+}
+
+/// Wraps `text` in ANSI dark gray (`\x1b[90m...\x1b[0m`) for `--dim`.
+pub fn ansi_dark_gray(text: str) -> str {
+    ansi_wrap("90", text)
+}
+
+/// Determines whether ANSI color output should be enabled from flags, `NO_COLOR`, and TTY state.
+pub fn should_enable_color(no_color: bool, force_color: bool, env_no_color: bool, is_tty: bool) -> bool {
+    if force_color {
+        return true
+    }
+    if no_color || env_no_color {
+        return false
+    }
+    is_tty
 }

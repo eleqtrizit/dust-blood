@@ -1,0 +1,296 @@
+namespace dustblood
+
+fn make_sample_tree() -> DisplayNode {
+    let a_file = DisplayNode {
+        size: 0u64,
+        name: "/tmp/test_dir/many/a_file",
+        children: [],
+    }
+    let hello_file = DisplayNode {
+        size: 4096u64,
+        name: "/tmp/test_dir/many/hello_file",
+        children: [],
+    }
+    let many = DisplayNode {
+        size: 8192u64,
+        name: "/tmp/test_dir/many",
+        children: [hello_file, a_file],
+    }
+    DisplayNode {
+        size: 12288u64,
+        name: "/tmp/test_dir",
+        children: [many],
+    }
+}
+
+test "render_tree normal bottom-up bars on right matches dust exact output" {
+    let root = make_sample_tree()
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        colors_on: false,
+        bars_on_right: true,
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = "   0B     ┌── a_file    │               ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░█ │   0%\n4.0Ki     ├── hello_file│               ░░░░░░░░░░░░░░░░█████████████████ │  33%\n8.0Ki   ┌─┴ many        │               █████████████████████████████████ │  67%\n 12Ki ┌─┴ test_dir      │████████████████████████████████████████████████ │ 100%\n"
+    std.r#test.assert_eq("bars_on_right tree", got, want)
+}
+
+test "render_tree normal bottom-up default left bars" {
+    let root = make_sample_tree()
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        colors_on: false,
+        bars_on_right: false,
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = "   0B     ┌── a_file    │█░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░                │   0%\n4.0Ki     ├── hello_file│█████████████████░░░░░░░░░░░░░░░░                │  33%\n8.0Ki   ┌─┴ many        │█████████████████████████████████                │  67%\n 12Ki ┌─┴ test_dir      │████████████████████████████████████████████████ │ 100%\n"
+    std.r#test.assert_eq("default left bars tree", got, want)
+}
+
+test "render_tree reversed top-down (-r)" {
+    let root = make_sample_tree()
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: false,
+        colors_on: false,
+        bars_on_right: false,
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = " 12Ki └─┬ test_dir      │████████████████████████████████████████████████ │ 100%\n8.0Ki   └─┬ many        │█████████████████████████████████                │  67%\n4.0Ki     ├── hello_file│█████████████████░░░░░░░░░░░░░░░░                │  33%\n   0B     └── a_file    │█░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░                │   0%\n"
+    std.r#test.assert_eq("reversed top-down tree", got, want)
+}
+
+test "render_tree multi-branch box drawing glyphs" {
+    let leaf1 = DisplayNode { size: 4096u64, name: "root/dir_a/f1", children: [] }
+    let leaf2 = DisplayNode { size: 2048u64, name: "root/dir_b/f2", children: [] }
+    let dir_a = DisplayNode { size: 4096u64, name: "root/dir_a", children: [leaf1] }
+    let dir_b = DisplayNode { size: 2048u64, name: "root/dir_b", children: [leaf2] }
+    let root = DisplayNode { size: 6144u64, name: "root", children: [dir_a, dir_b] }
+
+    let opts_rev = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        no_bars: true,
+        terminal_width: 80u64,
+    }
+    let got_rev = render_tree(root, opts_rev)
+    let want_rev = "2.0Ki     ┌── f2\n2.0Ki   ┌─┴ dir_b\n4.0Ki   │ ┌── f1\n4.0Ki   ├─┴ dir_a\n6.0Ki ┌─┴ root\n"
+    std.r#test.assert_eq("multi-branch bottom-up", got_rev, want_rev)
+
+    let opts_top = DisplayOptions {
+        short_paths: true,
+        is_reversed: false,
+        no_bars: true,
+        terminal_width: 80u64,
+    }
+    let got_top = render_tree(root, opts_top)
+    let want_top = "6.0Ki └─┬ root\n4.0Ki   ├─┬ dir_a\n4.0Ki   │ └── f1\n2.0Ki   └─┬ dir_b\n2.0Ki     └── f2\n"
+    std.r#test.assert_eq("multi-branch top-down", got_top, want_top)
+}
+
+test "render_tree full paths (-p)" {
+    let root = make_sample_tree()
+    let opts = DisplayOptions {
+        short_paths: false,
+        is_reversed: true,
+        colors_on: false,
+        bars_on_right: true,
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = "   0B     ┌── /tmp/test_dir/many/a_file    │         ░░░░░░░░░░░░░░░░░░░█ │   0%\n4.0Ki     ├── /tmp/test_dir/many/hello_file│         ░░░░░░░░░░██████████ │  33%\n8.0Ki   ┌─┴ /tmp/test_dir/many             │         ████████████████████ │  67%\n 12Ki ┌─┴ /tmp/test_dir                    │█████████████████████████████ │ 100%\n"
+    std.r#test.assert_eq("full paths tree", got, want)
+}
+
+test "render_tree no percent bars (-b)" {
+    let root = make_sample_tree()
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        no_bars: true,
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = "   0B     ┌── a_file\n4.0Ki     ├── hello_file\n8.0Ki   ┌─┴ many\n 12Ki ┌─┴ test_dir\n"
+    std.r#test.assert_eq("no bars tree", got, want)
+}
+
+test "render_tree skip total (--skip-total)" {
+    let a = DisplayNode { size: 4096u64, name: "dir_a", children: [] }
+    let b = DisplayNode { size: 2048u64, name: "dir_b", children: [] }
+    let root = DisplayNode { size: 6144u64, name: "(total)", children: [a, b] }
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        no_bars: true,
+        skip_total: true,
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = "2.0Ki ┌── dir_b\n4.0Ki ├── dir_a\n"
+    std.r#test.assert_eq("skip total", got, want)
+}
+
+test "render_tree screen reader (-R)" {
+    let child = DisplayNode { size: 2048u64, name: "/root/sub", children: [] }
+    let root = DisplayNode { size: 4096u64, name: "/root", children: [child] }
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        is_screen_reader: true,
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = "sub  1 2.0Ki  50%\nroot 0 4.0Ki 100%\n"
+    std.r#test.assert_eq("screen reader", got, want)
+}
+
+test "render_tree narrow width truncates ASCII and wide CJK names by display width" {
+    let long_ascii = DisplayNode {
+        size: 4096u64,
+        name: "very_long_name_that_exceeds_narrow_width",
+        children: [],
+    }
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        no_bars: true,
+        terminal_width: 27u64,
+    }
+    let got_ascii = render_tree(long_ascii, opts)
+    std.r#test.assert_eq("narrow ascii", got_ascii, "4.0Ki ┌── very_long_name_..\n")
+
+    let wide_node = DisplayNode {
+        size: 4096u64,
+        name: "ラウトは難しいですラウトは難しいです",
+        children: [],
+    }
+    let got_wide = render_tree(wide_node, opts)
+    std.r#test.assert_eq("narrow cjk", got_wide, "4.0Ki ┌── ラウトは難しい..\n")
+}
+
+test "render_tree unicode directory alignment matches dust" {
+    let jp = DisplayNode { size: 0u64, name: "/tmp/test_dir_unicode/ラウトは難しいです！.japan", children: [] }
+    let em = DisplayNode { size: 0u64, name: "/tmp/test_dir_unicode/👩.unicode", children: [] }
+    let root = DisplayNode { size: 4096u64, name: "/tmp/test_dir_unicode", children: [em, jp] }
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        bars_on_right: true,
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts)
+    let want = "   0B   ┌── ラウトは難しいです！.japan│                                 █ │   0%\n   0B   ├── 👩.unicode                │                                 █ │   0%\n4.0Ki ┌─┴ test_dir_unicode            │██████████████████████████████████ │ 100%\n"
+    std.r#test.assert_eq("unicode alignment", got, want)
+}
+
+test "render_tree bar shading levels 1 through 5" {
+    let d5 = DisplayNode { size: 500u64, name: "d5", children: [] }
+    let d4 = DisplayNode { size: 1500u64, name: "d4", children: [d5] }
+    let d3 = DisplayNode { size: 2500u64, name: "d3", children: [d4] }
+    let d2 = DisplayNode { size: 3500u64, name: "d2", children: [d3] }
+    let d1 = DisplayNode { size: 4096u64, name: "d1", children: [d2] }
+    let opts = DisplayOptions {
+        short_paths: true,
+        is_reversed: false,
+        terminal_width: 41u64,
+    }
+    let got = render_tree(d1, opts)
+    assert got.contains("█████████████")
+    assert got.contains("░")
+    assert got.contains("▒")
+    assert got.contains("▓")
+}
+
+test "render_tree ANSI colors, LS_COLORS, and --dim" {
+    let rs = DisplayNode { size: 4096u64, name: "proj/main.rs", children: [] }
+    let txt = DisplayNode { size: 1024u64, name: "proj/notes.txt", children: [] }
+    let root = DisplayNode { size: 5120u64, name: "proj", children: [rs, txt] }
+
+    let opts_color = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        colors_on: true,
+        no_bars: true,
+        ls_colors_env: .Some("di=01;34:*.rs=01;32"),
+        terminal_width: 80u64,
+    }
+    let got = render_tree(root, opts_color)
+    let want = "1.0Ki   ┌── notes.txt\n\x1b[31m4.0Ki\x1b[0m   ├── \x1b[1;32mmain.rs\x1b[0m\n\x1b[31m5.0Ki\x1b[0m ┌─┴ \x1b[1;34mproj\x1b[0m\n"
+    std.r#test.assert_eq("ls_colors styling", got, want)
+
+    let opts_dim = DisplayOptions {
+        short_paths: true,
+        is_reversed: true,
+        colors_on: false,
+        dim: true,
+        terminal_width: 40u64,
+    }
+    let got_dim = render_tree(root, opts_dim)
+    assert got_dim.contains("\x1b[90m")
+    assert got_dim.contains("\x1b[0m │")
+}
+
+test "render_tree filecount (-f) and filetime (-m)" {
+    let child = DisplayNode { size: 1000u64, name: "root/sub", children: [] }
+    let root = DisplayNode { size: 1234u64, name: "root", children: [child] }
+    let opts_fc = DisplayOptions {
+        by_filecount: true,
+        no_bars: true,
+        terminal_width: 80u64,
+    }
+    let got_fc = render_tree(root, opts_fc)
+    let want_fc = "1,000   ┌── sub\n1,234 ┌─┴ root\n"
+    std.r#test.assert_eq("filecount commas", got_fc, want_fc)
+
+    let ts_root = DisplayNode { size: 1700000000u64, name: "root", children: [] }
+    let opts_ft = DisplayOptions {
+        by_filetime: .Some(FileTimeKind.Modified),
+        utc_offset_secs: 0i64,
+        no_bars: true,
+        terminal_width: 80u64,
+    }
+    let got_ft = render_tree(ts_root, opts_ft)
+    std.r#test.assert_eq("filetime iso", got_ft, "2023-11-14T22:13:20 ┌──root\n")
+}
+
+test "render_json matches dust exact schema and escaping" {
+    let root = make_sample_tree()
+    let opts = DisplayOptions { output_format: OutputFormat.AutoIec }
+    let got = render_json(root, opts)
+    let want = "{\"size\":\"12Ki\",\"name\":\"/tmp/test_dir\",\"children\":[{\"size\":\"8.0Ki\",\"name\":\"/tmp/test_dir/many\",\"children\":[{\"size\":\"4.0Ki\",\"name\":\"/tmp/test_dir/many/hello_file\",\"children\":[]},{\"size\":\"0B\",\"name\":\"/tmp/test_dir/many/a_file\",\"children\":[]}]}]}\n"
+    std.r#test.assert_eq("json tree", got, want)
+
+    let escaped = DisplayNode { size: 1234u64, name: "a\"b\\c\nd", children: [] }
+    let opts_fc = DisplayOptions { by_filecount: true }
+    let got_fc = render_json(escaped, opts_fc)
+    std.r#test.assert_eq("json filecount escaped", got_fc, "{\"size\":\"1234\",\"name\":\"a\\\"b\\\\c\\nd\",\"children\":[]}\n")
+
+    let ts_node = DisplayNode { size: 1700000000u64, name: "f", children: [] }
+    let opts_ft = DisplayOptions { by_filetime: .Some(FileTimeKind.Modified), utc_offset_secs: 0i64 }
+    let got_ft = render_json(ts_node, opts_ft)
+    std.r#test.assert_eq("json filetime", got_ft, "{\"size\":\"2023-11-14T22:13:20\",\"name\":\"f\",\"children\":[]}\n")
+}
+
+test "format_errors covers missing, permission summary, print-errors, and unknown" {
+    let empty = runtime_errors_new()
+    std.r#test.assert_eq("empty errors", format_errors(empty, false), "")
+
+    let errs = runtime_errors_new()
+    errs.file_not_found.insert("/missing")
+    errs.no_permissions.insert("/root/secret")
+    errs.unknown_error.insert("io err")
+
+    let summary = format_errors(errs, false)
+    let want_summary = "No such file or directory: /missing\nDid not have permissions for all directories (add --print-errors to see errors)\nUnknown Error: io err\n"
+    std.r#test.assert_eq("errors summary", summary, want_summary)
+
+    let detailed = format_errors(errs, true)
+    let want_detailed = "No such file or directory: /missing\nDid not have permissions for directories: /root/secret\nUnknown Error: io err\n"
+    std.r#test.assert_eq("errors detailed", detailed, want_detailed)
+}
