@@ -28,7 +28,7 @@ See `DECISIONS.md` for full design rationale, per-optimization measurements, and
 
 ## Install
 
-Requires the `blood` toolchain (`v0.0.28`) and `just`.
+Requires the `blood` toolchain (`v0.0.28`) and `just`. Install instructions for Blood are available at https://blood-lang.org/.
 
 ```bash
 just install
