@@ -4,6 +4,7 @@ priv const WALKER_DAY_SECONDS: i64 = 86400i64
 priv const WALKER_MAX_EINTR_RETRIES: u64 = 999u64
 priv const WALKER_MAX_THREADS: u64 = 64u64
 priv const WALKER_DIR_BUF_CAP: u64 = 32768u64
+priv const WALKER_MAX_SEQ_OPEN_FDS: u64 = 64u64
 
 /// Traversal, sizing, and walk-time filter options.
 pub struct WalkOptions {
@@ -547,7 +548,33 @@ fn node_from_meta(
     }
 }
 
-fn scan_directory(
+priv fn close_opt_dir_fd(move fd_opt: Option<std.os.DirFd>) needs { std.os.Libc } {
+    match move fd_opt {
+        .Some(fd) => fd.close_quiet()
+        .None => ()
+    }
+}
+
+priv fn try_open_child_dir_at(parent: std.os.DirFd, raw_path: [u8]) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let n = raw_path.len()
+    let start = n
+    while start > 0u64 {
+        if raw_path[start - 1u64] == 47u8 {
+            break
+        }
+        start -= 1u64
+    }
+    if start >= n {
+        return .None
+    }
+    match try parent.open_dir_at_bytes(raw_path[start..n]) {
+        .Ok(fd) => .Some(fd)
+        .Err(_) => .None
+    }
+}
+
+fn scan_directory_with_fd(
+    move initial_fd: Option<std.os.DirFd>,
     dir_path: str,
     dir_raw: [u8],
     dir_depth: u64,
@@ -561,7 +588,8 @@ fn scan_directory(
     mut errors: RuntimeErrors,
     eintr_counter: std.sync.Atomic<u64>,
     progress: ProgressState,
-) needs { std.os.Libc } {
+    keep_fd_open: bool,
+) -> Option<std.os.DirFd> needs { std.os.Libc } {
     let needs_metadata = !opts.allowed_filesystems.is_empty() || compiled.has_time_filter
     let has_ignore_dirs = !opts.ignore_directories.is_empty()
     let has_fs_limit = !opts.allowed_filesystems.is_empty()
@@ -574,20 +602,26 @@ fn scan_directory(
     }
     let st = std.sys.CStat { words: [0i64; 18] }
     let target_st = std.sys.CStat { words: [0i64; 18] }
+    let pending_fd = move initial_fd
 
     while true {
-        let dir = std.os.DirFd.open_dir_bytes(dir_raw) catch {
-            err => {
-                if err.code == std.os.EINTR {
-                    errors.interrupted_count += 1u64
-                    let total_eintr = eintr_counter.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
-                    if total_eintr > WALKER_MAX_EINTR_RETRIES {
-                        return ()
+        let dir = match std.mem.replace(mut pending_fd, .None) {
+            .Some(fd) => fd
+            .None => std.os.DirFd.open_dir_bytes(dir_raw) catch {
+                err => {
+                    if err.code == std.os.EINTR {
+                        errors.interrupted_count += 1u64
+                        let total_eintr = eintr_counter.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+                        if total_eintr > WALKER_MAX_EINTR_RETRIES {
+                            close_opt_dir_fd(move pending_fd)
+                            return .None
+                        }
+                        continue
                     }
-                    continue
+                    record_dir_errno(err, dir_path, mut errors)
+                    close_opt_dir_fd(move pending_fd)
+                    return .None
                 }
-                record_dir_errno(err, dir_path, mut errors)
-                return ()
             }
         }
 
@@ -708,9 +742,8 @@ fn scan_directory(
             }
         }
 
-        dir.close_quiet()
-
         if interrupted {
+            dir.close_quiet()
             while files_out.len() > files_mark {
                 let _ = files_out.pop() catch { NotFound => break }
             }
@@ -720,7 +753,8 @@ fn scan_directory(
             errors.interrupted_count += 1u64
             let total_eintr = eintr_counter.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
             if total_eintr > WALKER_MAX_EINTR_RETRIES {
-                return ()
+                close_opt_dir_fd(move pending_fd)
+                return .None
             }
             continue
         }
@@ -728,8 +762,15 @@ fn scan_directory(
         if progress_on {
             progress_record_batch(progress, 1u64, dir_files, dir_bytes)
         }
-        return ()
+        close_opt_dir_fd(move pending_fd)
+        if keep_fd_open && !subdirs_out.is_empty() {
+            return .Some(dir)
+        }
+        dir.close_quiet()
+        return .None
     }
+    close_opt_dir_fd(move pending_fd)
+    .None
 }
 
 fn walk_single_root_seq(
@@ -757,7 +798,10 @@ fn walk_single_root_seq(
 
     let root_files: Vec<Node> = []
     let root_subdirs: Vec<SubdirEntry> = []
-    scan_directory(
+    let open_fd_count: u64 = 0u64
+    let fd_stack: Vec<Option<std.os.DirFd>> = Vec.new_linear()
+    let root_fd = scan_directory_with_fd(
+        .None,
         root_dir,
         std.bytes.of_str(root_dir),
         0u64,
@@ -771,7 +815,12 @@ fn walk_single_root_seq(
         mut errors,
         eintr_counter,
         progress,
+        true,
     )
+    if root_fd.is_some() {
+        open_fd_count += 1u64
+    }
+    fd_stack.push_linear(move root_fd)
 
     let stack: Vec<SeqFrame> = []
     stack.push(SeqFrame {
@@ -788,6 +837,11 @@ fn walk_single_root_seq(
         let top_idx = stack.len() - 1u64
         if stack[top_idx].subdirs.is_empty() {
             let frame = stack.pop() catch { NotFound => break }
+            let frame_fd = fd_stack.pop_linear() catch { NotFound => .None }
+            if frame_fd.is_some() {
+                open_fd_count -= 1u64
+            }
+            close_opt_dir_fd(move frame_fd)
             if frame.has_ancestor {
                 let _ = ancestors.pop() catch { NotFound => InodeDevice { ino: 0u64, dev: 0u64 } }
             }
@@ -823,9 +877,23 @@ fn walk_single_root_seq(
             false
         }
 
+        let parent_fd_opt = fd_stack.pop_linear() catch { NotFound => .None }
+        let child_initial_fd: Option<std.os.DirFd> = match move parent_fd_opt {
+            .Some(parent_fd) => {
+                let opened = try_open_child_dir_at(parent_fd, sub.raw_path)
+                fd_stack.push_linear(.Some(parent_fd))
+                opened
+            }
+            .None => {
+                fd_stack.push_linear(.None)
+                .None
+            }
+        }
+
         let child_files: Vec<Node> = []
         let child_subdirs: Vec<SubdirEntry> = []
-        scan_directory(
+        let child_fd = scan_directory_with_fd(
+            move child_initial_fd,
             sub.dir_path,
             sub.raw_path,
             child_depth,
@@ -839,7 +907,12 @@ fn walk_single_root_seq(
             mut errors,
             eintr_counter,
             progress,
+            open_fd_count < WALKER_MAX_SEQ_OPEN_FDS,
         )
+        if child_fd.is_some() {
+            open_fd_count += 1u64
+        }
+        fd_stack.push_linear(move child_fd)
 
         stack.push(SeqFrame {
             dir_path: sub.dir_path,
@@ -851,6 +924,7 @@ fn walk_single_root_seq(
         })
     }
 
+    fd_stack.drain_with { move fd_opt => close_opt_dir_fd(move fd_opt) }
     let _ = std.sync.Atomic.into_inner(move eintr_counter)
     finished_root
 }
@@ -962,61 +1036,135 @@ fn walk_single_root_par(
         let local_errors = runtime_errors_new()
 
         while true {
-            let job = work_ch.recv() catch {
+            let first_job = work_ch.recv() catch {
                 std.sync.ChannelClosed => break
             }
-            let local_files: Vec<Node> = []
-            let local_subdirs: Vec<SubdirEntry> = []
-            scan_directory(
-                job.dir_path,
-                job.raw_path,
-                job.depth,
-                job.meta,
-                job.ancestors,
-                opts,
-                compiled,
-                mut dir_buf,
-                mut local_files,
-                mut local_subdirs,
-                mut local_errors,
-                eintr_counter,
-                progress,
-            )
+            let cur_job_opt: Option<DirJob> = .Some(first_job)
+            let cur_fd: Option<std.os.DirFd> = .None
 
-            let child_depth = job.depth + 1u64
-            while !local_subdirs.is_empty() {
-                let sub = local_subdirs.pop() catch { NotFound => break }
-                let child_id = next_dir_id.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                let child_anc: Vec<InodeDevice> = if opts.follow_links {
-                    let anc = job.ancestors.clone()
-                    if sub.meta.inode_device is .Some(aid) {
-                        anc.push(aid)
+            while true {
+                let .Some(job) = std.mem.replace(mut cur_job_opt, .None) else { break }
+                let local_files: Vec<Node> = []
+                let local_subdirs: Vec<SubdirEntry> = []
+                let open_fd = scan_directory_with_fd(
+                    std.mem.replace(mut cur_fd, .None),
+                    job.dir_path,
+                    job.raw_path,
+                    job.depth,
+                    job.meta,
+                    job.ancestors,
+                    opts,
+                    compiled,
+                    mut dir_buf,
+                    mut local_files,
+                    mut local_subdirs,
+                    mut local_errors,
+                    eintr_counter,
+                    progress,
+                    true,
+                )
+
+                let n_subs = local_subdirs.len()
+                if n_subs > 0u64 {
+                    let child_depth = job.depth + 1u64
+                    let base_id = next_dir_id.fetch_add(n_subs, std.sync.Ordering.Relaxed)
+
+                    let first_sub = local_subdirs.pop() catch {
+                        NotFound => {
+                            close_opt_dir_fd(move open_fd)
+                            local_results.push(DirResult {
+                                dir_id: job.dir_id,
+                                parent_id: job.parent_id,
+                                dir_path: job.dir_path,
+                                depth: job.depth,
+                                meta: job.meta,
+                                files: local_files,
+                            })
+                            break
+                        }
                     }
-                    anc
-                } else {
-                    []
-                }
-                let _ = in_flight.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                let child_job = DirJob {
-                    dir_id: child_id,
-                    parent_id: .Some(job.dir_id),
-                    dir_path: sub.dir_path,
-                    raw_path: sub.raw_path,
-                    depth: child_depth,
-                    meta: sub.meta,
-                    ancestors: child_anc,
-                }
-                let _ = work_ch.try_send(move child_job)
-            }
 
-            local_results.push(DirResult {
-                dir_id: job.dir_id,
-                parent_id: job.parent_id,
-                dir_path: job.dir_path,
-                depth: job.depth,
-                meta: job.meta,
-                files: local_files,
-            })
+                    let next_fd: Option<std.os.DirFd> = match move open_fd {
+                        .Some(parent_fd) => {
+                            let child_fd = try_open_child_dir_at(parent_fd, first_sub.raw_path)
+                            parent_fd.close_quiet()
+                            child_fd
+                        }
+                        .None => .None
+                    }
+
+                    let remaining = local_subdirs.len()
+                    if remaining > 0u64 {
+                        let _ = in_flight.fetch_add(remaining, std.sync.Ordering.AcqRel)
+                        let sib_idx: u64 = 1u64
+                        while !local_subdirs.is_empty() {
+                            let sub = local_subdirs.pop() catch { NotFound => break }
+                            let child_anc: Vec<InodeDevice> = if opts.follow_links {
+                                let anc = job.ancestors.clone()
+                                if sub.meta.inode_device is .Some(aid) {
+                                    anc.push(aid)
+                                }
+                                anc
+                            } else {
+                                []
+                            }
+                            let child_job = DirJob {
+                                dir_id: base_id + sib_idx,
+                                parent_id: .Some(job.dir_id),
+                                dir_path: sub.dir_path,
+                                raw_path: sub.raw_path,
+                                depth: child_depth,
+                                meta: sub.meta,
+                                ancestors: child_anc,
+                            }
+                            sib_idx += 1u64
+                            let _ = work_ch.try_send(move child_job)
+                        }
+                    }
+
+                    let first_anc: Vec<InodeDevice> = if opts.follow_links {
+                        let anc = job.ancestors
+                        if first_sub.meta.inode_device is .Some(aid) {
+                            anc.push(aid)
+                        }
+                        anc
+                    } else {
+                        []
+                    }
+
+                    local_results.push(DirResult {
+                        dir_id: job.dir_id,
+                        parent_id: job.parent_id,
+                        dir_path: job.dir_path,
+                        depth: job.depth,
+                        meta: job.meta,
+                        files: local_files,
+                    })
+
+                    cur_job_opt = .Some(DirJob {
+                        dir_id: base_id,
+                        parent_id: .Some(job.dir_id),
+                        dir_path: first_sub.dir_path,
+                        raw_path: first_sub.raw_path,
+                        depth: child_depth,
+                        meta: first_sub.meta,
+                        ancestors: first_anc,
+                    })
+                    close_opt_dir_fd(std.mem.replace(mut cur_fd, move next_fd))
+                } else {
+                    close_opt_dir_fd(move open_fd)
+                    local_results.push(DirResult {
+                        dir_id: job.dir_id,
+                        parent_id: job.parent_id,
+                        dir_path: job.dir_path,
+                        depth: job.depth,
+                        meta: job.meta,
+                        files: local_files,
+                    })
+                    break
+                }
+            }
+            close_opt_dir_fd(move cur_fd)
 
             let prev = in_flight.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             if prev == 1u64 {
