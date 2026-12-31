@@ -13,13 +13,10 @@ pub struct AggregateOptions {
     pub keep_collapsed: Set<str> = Set.new(),
 }
 
-struct ArenaNode {
-    name: str,
-    size: u64,
-    depth: u64,
-    is_dir: bool,
-    is_file: bool,
-    children: Vec<u64>,
+struct LazyNode {
+    node: Node,
+    expanded_children: Vec<u64>,
+    expanded: bool,
 }
 
 struct ExtBucket {
@@ -30,30 +27,30 @@ struct ExtBucket {
 /// Selects up to `opts.number_of_lines` largest nodes from `top_level_nodes` and builds a `DisplayNode` tree.
 pub fn get_biggest(move top_level_nodes: Vec<Node>, opts: AggregateOptions) -> DisplayNode {
     let top_count = top_level_nodes.len()
-    let arena: Vec<ArenaNode> = []
+    let arena: Vec<LazyNode> = []
     let heap: Vec<u64> = []
 
     let root_idx = if top_count == 0u64 {
         let root = total_node_builder(0u64, [])
-        insert_into_arena(mut arena, move root)
+        insert_lazy(mut arena, move root)
     } else if top_count > 1u64 {
         let total_size = compute_total_size(top_level_nodes, opts.by_filetime)
         let deduped = handle_duplicate_top_level_names(move top_level_nodes, opts.short_paths)
         let root = total_node_builder(total_size, move deduped)
-        let idx = insert_into_arena(mut arena, move root)
-        always_add_children(mut heap, arena, idx, opts)
+        let idx = insert_lazy(mut arena, move root)
+        always_add_children(mut heap, mut arena, idx, opts)
         idx
     } else {
         let nodes = top_level_nodes
         let root = nodes.pop() catch {
             NotFound => total_node_builder(0u64, [])
         }
-        let idx = insert_into_arena(mut arena, move root)
-        add_children(mut heap, arena, idx, opts)
+        let idx = insert_lazy(mut arena, move root)
+        add_children(mut heap, mut arena, idx, opts)
         idx
     }
 
-    fill_remaining_lines(mut heap, arena, root_idx, opts)
+    fill_remaining_lines(mut heap, mut arena, root_idx, opts)
 }
 
 /// Groups all files under `top_level_nodes` by file extension (`-t` / `--file-types`).
@@ -163,29 +160,33 @@ fn compute_total_size(nodes: [Node], by_filetime: Option<FileTimeKind>) -> u64 {
     total
 }
 
-fn insert_into_arena(mut arena: Vec<ArenaNode>, move node: Node) -> u64 {
+fn insert_lazy(mut arena: Vec<LazyNode>, move node: Node) -> u64 {
     let idx = arena.len()
-    let raw_children = node.children
-    arena.push(ArenaNode {
-        name: node.name,
-        size: node.size,
-        depth: node.depth,
-        is_dir: node.is_dir,
-        is_file: node.is_file,
-        children: [],
+    arena.push(LazyNode {
+        node,
+        expanded_children: [],
+        expanded: false,
     })
+    idx
+}
+
+fn expand_lazy_children(mut arena: Vec<LazyNode>, node_idx: u64) {
+    if arena[node_idx].expanded {
+        return
+    }
+    let raw_children = std.mem.replace(mut arena[node_idx].node.children, [])
     let child_indices: Vec<u64> = Vec.with_capacity(raw_children.len())
     for child in move raw_children {
-        let child_idx = insert_into_arena(mut arena, move child)
+        let child_idx = insert_lazy(mut arena, move child)
         child_indices.push(child_idx)
     }
-    arena[idx].children = child_indices
-    idx
+    arena[node_idx].expanded_children = child_indices
+    arena[node_idx].expanded = true
 }
 
 fn fill_remaining_lines(
     mut heap: Vec<u64>,
-    arena: [ArenaNode],
+    mut arena: Vec<LazyNode>,
     root_idx: u64,
     opts: AggregateOptions,
 ) -> DisplayNode {
@@ -195,12 +196,17 @@ fn fill_remaining_lines(
         let .Some(line_idx) = heap_pop(mut heap, arena) else {
             break
         }
-        let line_name = arena[line_idx].name.clone()
-        if !opts.only_file || arena[line_idx].children.is_empty() {
+        let line_name = arena[line_idx].node.name.clone()
+        let is_leaf = if arena[line_idx].expanded {
+            arena[line_idx].expanded_children.is_empty()
+        } else {
+            arena[line_idx].node.children.is_empty()
+        }
+        if !opts.only_file || is_leaf {
             allowed_nodes.insert(line_name.clone(), line_idx)
         }
         if !opts.keep_collapsed.contains(line_name) {
-            add_children(mut heap, arena, line_idx, opts)
+            add_children(mut heap, mut arena, line_idx, opts)
         }
     }
 
@@ -213,32 +219,33 @@ fn fill_remaining_lines(
 
 fn add_children(
     mut heap: Vec<u64>,
-    arena: [ArenaNode],
+    mut arena: Vec<LazyNode>,
     node_idx: u64,
     opts: AggregateOptions,
 ) {
-    if opts.depth > arena[node_idx].depth {
-        always_add_children(mut heap, arena, node_idx, opts)
+    if opts.depth > arena[node_idx].node.depth {
+        always_add_children(mut heap, mut arena, node_idx, opts)
     }
 }
 
 fn always_add_children(
     mut heap: Vec<u64>,
-    arena: [ArenaNode],
+    mut arena: Vec<LazyNode>,
     node_idx: u64,
     opts: AggregateOptions,
 ) {
-    let child_count = arena[node_idx].children.len()
+    expand_lazy_children(mut arena, node_idx)
+    let child_count = arena[node_idx].expanded_children.len()
     for i in 0..child_count {
-        let child_idx = arena[node_idx].children[i]
+        let child_idx = arena[node_idx].expanded_children[i]
         let passes_size = match opts.min_size {
-            .Some(ms) => arena[child_idx].size > ms,
-            .None => !opts.using_a_filter || arena[child_idx].is_file || arena[child_idx].size > 0u64,
+            .Some(ms) => arena[child_idx].node.size > ms,
+            .None => !opts.using_a_filter || arena[child_idx].node.is_file || arena[child_idx].node.size > 0u64,
         }
         if !passes_size {
             continue
         }
-        let passes_dir = !opts.only_dir || arena[child_idx].depth == 0u64 || arena[child_idx].is_dir
+        let passes_dir = !opts.only_dir || arena[child_idx].node.depth == 0u64 || arena[child_idx].node.is_dir
         if !passes_dir {
             continue
         }
@@ -247,45 +254,47 @@ fn always_add_children(
 }
 
 fn recursive_rebuilder(
-    arena: [ArenaNode],
+    arena: [LazyNode],
     allowed_nodes: Map<str, u64>,
     current_idx: u64,
 ) -> DisplayNode {
     let new_children: Vec<DisplayNode> = []
-    let child_count = arena[current_idx].children.len()
-    for i in 0..child_count {
-        let child_idx = arena[current_idx].children[i]
-        if allowed_nodes.contains(arena[child_idx].name) {
-            new_children.push(recursive_rebuilder(arena, allowed_nodes, child_idx))
+    if arena[current_idx].expanded {
+        let child_count = arena[current_idx].expanded_children.len()
+        for i in 0..child_count {
+            let child_idx = arena[current_idx].expanded_children[i]
+            if allowed_nodes.contains(arena[child_idx].node.name) {
+                new_children.push(recursive_rebuilder(arena, allowed_nodes, child_idx))
+            }
         }
     }
     build_display_node(
         move new_children,
-        arena[current_idx].name,
-        arena[current_idx].size,
-        arena[current_idx].is_dir,
+        arena[current_idx].node.name,
+        arena[current_idx].node.size,
+        arena[current_idx].node.is_dir,
     )
 }
 
 fn flat_rebuilder(
-    arena: [ArenaNode],
+    arena: [LazyNode],
     allowed_nodes: Map<str, u64>,
     root_idx: u64,
 ) -> DisplayNode {
     let new_children: Vec<DisplayNode> = []
     allowed_nodes.for_each { _k, idx =>
         new_children.push(DisplayNode {
-            size: arena[idx].size,
-            name: arena[idx].name.clone(),
+            size: arena[idx].node.size,
+            name: arena[idx].node.name.clone(),
             children: [],
-            is_dir: arena[idx].is_dir,
+            is_dir: arena[idx].node.is_dir,
         })
     }
     build_display_node(
         move new_children,
-        arena[root_idx].name,
-        arena[root_idx].size,
-        arena[root_idx].is_dir,
+        arena[root_idx].node.name,
+        arena[root_idx].node.size,
+        arena[root_idx].node.is_dir,
     )
 }
 
@@ -305,29 +314,26 @@ fn build_display_node(
     }
 }
 
-fn cmp_arena_node(arena: [ArenaNode], a_idx: u64, b_idx: u64) -> Ordering {
-    if a_idx == b_idx {
-        return Ordering.Equal
-    }
-    if arena[a_idx].size < arena[b_idx].size {
+fn cmp_raw_node(a: Node, b: Node) -> Ordering {
+    if a.size < b.size {
         return Ordering.Less
     }
-    if arena[a_idx].size > arena[b_idx].size {
+    if a.size > b.size {
         return Ordering.Greater
     }
-    if arena[a_idx].name < arena[b_idx].name {
+    if a.name < b.name {
         return Ordering.Less
     }
-    if arena[a_idx].name > arena[b_idx].name {
+    if a.name > b.name {
         return Ordering.Greater
     }
-    cmp_arena_children(arena, arena[a_idx].children, arena[b_idx].children)
+    cmp_raw_node_children(a.children, b.children)
 }
 
-fn cmp_arena_children(arena: [ArenaNode], a_children: [u64], b_children: [u64]) -> Ordering {
+fn cmp_raw_node_children(a_children: [Node], b_children: [Node]) -> Ordering {
     let min_len = std.num.min(a_children.len(), b_children.len())
     for i in 0..min_len {
-        let ord = cmp_arena_node(arena, a_children[i], b_children[i])
+        let ord = cmp_raw_node(a_children[i], b_children[i])
         if ord != Ordering.Equal {
             return ord
         }
@@ -341,7 +347,26 @@ fn cmp_arena_children(arena: [ArenaNode], a_children: [u64], b_children: [u64]) 
     Ordering.Equal
 }
 
-fn heap_push(mut heap: Vec<u64>, arena: [ArenaNode], idx: u64) {
+fn cmp_arena_node(arena: [LazyNode], a_idx: u64, b_idx: u64) -> Ordering {
+    if a_idx == b_idx {
+        return Ordering.Equal
+    }
+    if arena[a_idx].node.size < arena[b_idx].node.size {
+        return Ordering.Less
+    }
+    if arena[a_idx].node.size > arena[b_idx].node.size {
+        return Ordering.Greater
+    }
+    if arena[a_idx].node.name < arena[b_idx].node.name {
+        return Ordering.Less
+    }
+    if arena[a_idx].node.name > arena[b_idx].node.name {
+        return Ordering.Greater
+    }
+    cmp_raw_node_children(arena[a_idx].node.children, arena[b_idx].node.children)
+}
+
+fn heap_push(mut heap: Vec<u64>, arena: [LazyNode], idx: u64) {
     let pos = heap.len()
     heap.push(idx)
     while pos > 0u64 {
@@ -357,7 +382,7 @@ fn heap_push(mut heap: Vec<u64>, arena: [ArenaNode], idx: u64) {
     }
 }
 
-fn heap_pop(mut heap: Vec<u64>, arena: [ArenaNode]) -> Option<u64> {
+fn heap_pop(mut heap: Vec<u64>, arena: [LazyNode]) -> Option<u64> {
     if heap.is_empty() {
         return .None
     }
