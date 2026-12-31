@@ -93,14 +93,6 @@ pub fn progress_reset_root(state: ProgressState, root_index: u64) {
     state.root_index.store(root_index, std.sync.Ordering.Relaxed)
 }
 
-/// Atomically adds `bytes` to the running byte total.
-pub fn progress_record_bytes(state: ProgressState, bytes: u64) {
-    if !state.enabled || bytes == 0u64 {
-        return
-    }
-    let _ = state.bytes_seen.fetch_add(bytes, std.sync.Ordering.Relaxed)
-}
-
 /// Atomically increments the indexed file count and adds `bytes` to the running byte total.
 pub fn progress_record_file(state: ProgressState, bytes: u64) {
     if !state.enabled {
@@ -112,12 +104,20 @@ pub fn progress_record_file(state: ProgressState, bytes: u64) {
     }
 }
 
-/// Atomically increments the indexed directory count.
-pub fn progress_record_dir(state: ProgressState) {
+/// Atomically adds batched `dirs`, `files`, and `bytes` counts to the progress state.
+pub fn progress_record_batch(state: ProgressState, dirs: u64, files: u64, bytes: u64) {
     if !state.enabled {
         return
     }
-    let _ = state.num_dirs.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    if dirs > 0u64 {
+        let _ = state.num_dirs.fetch_add(dirs, std.sync.Ordering.Relaxed)
+    }
+    if files > 0u64 {
+        let _ = state.num_files.fetch_add(files, std.sync.Ordering.Relaxed)
+    }
+    if bytes > 0u64 {
+        let _ = state.bytes_seen.fetch_add(bytes, std.sync.Ordering.Relaxed)
+    }
 }
 
 /// Switches the indicator phase to `ProgressOp.Preparing` (post-walk deduplication/aggregation).

@@ -726,15 +726,7 @@ fn scan_directory(
         }
 
         if progress_on {
-            progress_record_dir(progress)
-            if dir_files > 0u64 {
-                for _ in 0..dir_files {
-                    progress_record_file(progress, 0u64)
-                }
-            }
-            if dir_bytes > 0u64 {
-                progress_record_bytes(progress, dir_bytes)
-            }
+            progress_record_batch(progress, 1u64, dir_files, dir_bytes)
         }
         return ()
     }

@@ -83,9 +83,7 @@ test "atomic progress updates, phase transitions, and reset work" {
     progress_reset_root(state, 0u64)
     progress_record_file(state, 1024u64)
     progress_record_file(state, 2048u64)
-    progress_record_bytes(state, 512u64)
-    progress_record_dir(state)
-    progress_record_dir(state)
+    progress_record_batch(state, 2u64, 0u64, 512u64)
 
     let snap1 = progress_snapshot(state, roots)
     assert snap1.path == "/data"
@@ -125,8 +123,7 @@ test "disabled progress state is a zero-output no-op" {
 
         progress_reset_root(state, 0u64)
         progress_record_file(state, 4096u64)
-        progress_record_bytes(state, 1024u64)
-        progress_record_dir(state)
+        progress_record_batch(state, 1u64, 0u64, 1024u64)
         progress_set_preparing(state)
 
         let snap = progress_snapshot(state, roots)
@@ -218,8 +215,7 @@ test "concurrent worker threads update atomic counters without loss" {
         let state = progress_new(true)
         std.tasks.parallel_for(4u64) { _ =>
             for _ in 0..250u64 {
-                progress_record_file(state, 100u64)
-                progress_record_dir(state)
+                progress_record_batch(state, 1u64, 1u64, 100u64)
             }
         }
         let snap = progress_snapshot(state, roots)
@@ -227,5 +223,30 @@ test "concurrent worker threads update atomic counters without loss" {
         assert snap.num_dirs == 1000u64
         assert snap.bytes_seen == 100_000u64
         progress_close(move state)
+    }
+}
+
+test "progress_record_batch updates dirs, files, and bytes atomically" {
+    provide { std.tasks.PoolTasks } {
+        let roots: Vec<str> = ["/batch"]
+        let state = progress_new(true)
+        std.tasks.parallel_for(4u64) { _ =>
+            for _ in 0..100u64 {
+                progress_record_batch(state, 1u64, 5u64, 4096u64)
+            }
+        }
+        let snap = progress_snapshot(state, roots)
+        assert snap.num_dirs == 400u64
+        assert snap.num_files == 2000u64
+        assert snap.bytes_seen == 1_638_400u64
+        progress_close(move state)
+
+        let disabled = progress_new(false)
+        progress_record_batch(disabled, 3u64, 10u64, 999u64)
+        let dsnap = progress_snapshot(disabled, roots)
+        assert dsnap.num_dirs == 0u64
+        assert dsnap.num_files == 0u64
+        assert dsnap.bytes_seen == 0u64
+        progress_close(move disabled)
     }
 }
