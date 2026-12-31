@@ -1,0 +1,264 @@
+namespace dustblood
+
+/// Default interval between progress ticks (100 ms in nanoseconds).
+pub const PROGRESS_TICK_NS: u64 = 100_000_000u64
+
+const OP_INDEXING: u8 = 0u8
+const OP_PREPARING: u8 = 1u8
+const OP_DONE: u8 = 2u8
+
+/// Current phase of a directory walk displayed by the stderr progress indicator.
+@derive(Copy, std.Eq, std.Show)
+pub enum ProgressOp {
+    Indexing,
+    Preparing,
+    Done,
+}
+
+/// Immutable snapshot of progress counters for formatting and inspection.
+@derive(std.Eq, std.Show)
+pub struct ProgressSnapshot {
+    pub path: str,
+    pub bytes_seen: u64,
+    pub num_files: u64,
+    pub num_dirs: u64,
+    pub root_index: u64,
+    pub op: ProgressOp,
+}
+
+/// Lock-free atomic progress state shared across walker threads and the stderr reporter.
+pub struct ProgressState {
+    priv enabled: bool,
+    priv bytes_seen: std.sync.Atomic<u64>,
+    priv num_files: std.sync.Atomic<u64>,
+    priv num_dirs: std.sync.Atomic<u64>,
+    priv root_index: std.sync.Atomic<u64>,
+    priv op: std.sync.Atomic<u8>,
+    priv stop_flag: std.sync.WaitFlag,
+}
+
+/// Configuration flags controlling whether live stderr progress output is enabled.
+@derive(Copy, std.Eq, std.Show)
+pub struct ProgressConfig {
+    pub no_progress: bool,
+    pub output_json: bool,
+}
+
+/// Returns true when live stderr progress output should be active.
+pub fn should_enable_progress(cfg: ProgressConfig) -> bool needs { std.sys.Stdio } {
+    if cfg.no_progress || cfg.output_json {
+        return false
+    }
+    std.sys.Stdio.is_tty(2i32)
+}
+
+/// Creates a new `ProgressState`. When `enabled` is false, updates and the reporter loop are no-ops.
+pub fn progress_new(enabled: bool) -> ProgressState {
+    ProgressState {
+        enabled,
+        bytes_seen: std.sync.Atomic.new(0u64),
+        num_files: std.sync.Atomic.new(0u64),
+        num_dirs: std.sync.Atomic.new(0u64),
+        root_index: std.sync.Atomic.new(0u64),
+        op: std.sync.Atomic.new(OP_INDEXING),
+        stop_flag: std.sync.WaitFlag.new(),
+    }
+}
+
+/// Releases resources held by a `ProgressState` after all tasks referencing it have joined.
+pub fn progress_close(move state: ProgressState) {
+    let ProgressState { stop_flag, .. } = move state
+    std.sync.WaitFlag.close(move stop_flag)
+}
+
+/// Returns whether this `ProgressState` has progress reporting enabled.
+pub fn progress_is_enabled(state: ProgressState) -> bool {
+    state.enabled
+}
+
+/// Returns whether `progress_finish` has been called on `state`.
+pub fn progress_is_done(state: ProgressState) -> bool {
+    state.stop_flag.is_set() || state.op.load(std.sync.Ordering.Acquire) == OP_DONE
+}
+
+/// Resets counters and selects `root_index` for a new root directory indexing pass.
+pub fn progress_reset_root(state: ProgressState, root_index: u64) {
+    if !state.enabled {
+        return
+    }
+    state.op.store(OP_INDEXING, std.sync.Ordering.Relaxed)
+    state.bytes_seen.store(0u64, std.sync.Ordering.Relaxed)
+    state.num_files.store(0u64, std.sync.Ordering.Relaxed)
+    state.num_dirs.store(0u64, std.sync.Ordering.Relaxed)
+    state.root_index.store(root_index, std.sync.Ordering.Relaxed)
+}
+
+/// Atomically adds `bytes` to the running byte total.
+pub fn progress_record_bytes(state: ProgressState, bytes: u64) {
+    if !state.enabled || bytes == 0u64 {
+        return
+    }
+    let _ = state.bytes_seen.fetch_add(bytes, std.sync.Ordering.Relaxed)
+}
+
+/// Atomically increments the indexed file count and adds `bytes` to the running byte total.
+pub fn progress_record_file(state: ProgressState, bytes: u64) {
+    if !state.enabled {
+        return
+    }
+    let _ = state.num_files.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    if bytes > 0u64 {
+        let _ = state.bytes_seen.fetch_add(bytes, std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Atomically increments the indexed directory count.
+pub fn progress_record_dir(state: ProgressState) {
+    if !state.enabled {
+        return
+    }
+    let _ = state.num_dirs.fetch_add(1u64, std.sync.Ordering.Relaxed)
+}
+
+/// Switches the indicator phase to `ProgressOp.Preparing` (post-walk deduplication/aggregation).
+pub fn progress_set_preparing(state: ProgressState) {
+    if !state.enabled {
+        return
+    }
+    state.op.store(OP_PREPARING, std.sync.Ordering.Relaxed)
+}
+
+/// Marks progress as done and wakes the background reporter to clear the stderr line and exit.
+pub fn progress_finish(state: ProgressState) {
+    state.op.store(OP_DONE, std.sync.Ordering.Release)
+    state.stop_flag.notify_all()
+}
+
+fn decode_op(raw: u8) -> ProgressOp {
+    match raw {
+        0u8 => ProgressOp.Indexing
+        1u8 => ProgressOp.Preparing
+        _ => ProgressOp.Done
+    }
+}
+
+/// Reads an immutable snapshot of the current progress state, resolving the active path from `root_paths`.
+pub fn progress_snapshot(state: ProgressState, root_paths: [str]) -> ProgressSnapshot {
+    let idx = state.root_index.load(std.sync.Ordering.Relaxed)
+    let path = if idx < root_paths.len() {
+        root_paths[idx].clone()
+    } else {
+        ""
+    }
+    ProgressSnapshot {
+        path,
+        bytes_seen: state.bytes_seen.load(std.sync.Ordering.Relaxed),
+        num_files: state.num_files.load(std.sync.Ordering.Relaxed),
+        num_dirs: state.num_dirs.load(std.sync.Ordering.Relaxed),
+        root_index: idx,
+        op: decode_op(state.op.load(std.sync.Ordering.Acquire)),
+    }
+}
+
+/// Returns the ASCII spinner frame for `tick_idx` (`-`, `\`, `|`, `/`).
+pub fn spinner_char(tick_idx: u64) -> str {
+    match tick_idx % 4u64 {
+        0u64 => "-"
+        1u64 => "\\"
+        2u64 => "|"
+        _ => "/"
+    }
+}
+
+/// Formats the plain progress status text matching `dust`'s `Indexing:` / `Preparing:` layout.
+pub fn format_progress_line(snap: ProgressSnapshot, spinner_idx: u64, fmt: OutputFormat) -> str {
+    let spin = spinner_char(spinner_idx)
+    let size = human_readable_number(snap.bytes_seen, fmt)
+    match snap.op {
+        ProgressOp.Indexing => {
+            if snap.path.is_empty() {
+                "Indexing: ${snap.num_files} files, ${size} ... ${spin}"
+            } else {
+                "Indexing: ${snap.path} ${snap.num_files} files, ${size} ... ${spin}"
+            }
+        }
+        ProgressOp.Preparing => {
+            if snap.path.is_empty() {
+                "Preparing: ${size} ... ${spin}"
+            } else {
+                "Preparing: ${snap.path} ${size} ... ${spin}"
+            }
+        }
+        ProgressOp.Done => ""
+    }
+}
+
+/// Returns the ANSI carriage-return and clear-entire-line sequence (`\r\x1b[2K`).
+pub fn progress_clear_sequence() -> str {
+    let buf = std.bytes.Bytes.with_capacity(5u64)
+    buf.push_byte(13u8)
+    buf.push_byte(27u8)
+    buf.push_byte(91u8)
+    buf.push_byte(50u8)
+    buf.push_byte(75u8)
+    try { buf.to_str()? } catch {
+        std.Malformed { .. } => "\r"
+    }
+}
+
+/// Formats one stderr update frame prefixed with `\r\x1b[2K`, or `""` when `ProgressOp.Done`.
+pub fn format_progress_tick(snap: ProgressSnapshot, spinner_idx: u64, fmt: OutputFormat) -> str {
+    let line = format_progress_line(snap, spinner_idx, fmt)
+    if line.is_empty() {
+        return ""
+    }
+    let clear = progress_clear_sequence()
+    "${clear}${line}"
+}
+
+fn write_stderr_best_effort(text: str) -> bool needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return true
+    }
+    std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+/// Runs the stderr progress reporter loop until `progress_finish` is called.
+///
+/// Returns immediately with zero output when `state` is disabled.
+pub fn run_progress_loop(
+    state: ProgressState,
+    root_paths: [str],
+    fmt: OutputFormat,
+    tick_ns: u64,
+) needs { std.sys.Stdio } {
+    if !state.enabled {
+        return
+    }
+    let interval = if tick_ns == 0u64 { PROGRESS_TICK_NS } else { tick_ns }
+    let spinner_idx: u64 = 0u64
+    let wrote_any = false
+    while !state.stop_flag.wait_timeout(interval) {
+        if progress_is_done(state) {
+            break
+        }
+        let snap = progress_snapshot(state, root_paths)
+        if snap.op == ProgressOp.Done {
+            break
+        }
+        let tick = format_progress_tick(snap, spinner_idx, fmt)
+        if !tick.is_empty() {
+            if !write_stderr_best_effort(tick) {
+                return
+            }
+            wrote_any = true
+        }
+        spinner_idx = (spinner_idx + 1u64) % 4u64
+    }
+    if wrote_any {
+        let _ = write_stderr_best_effort(progress_clear_sequence())
+    }
+}

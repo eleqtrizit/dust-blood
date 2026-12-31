@@ -68,7 +68,7 @@ fn filter_non_empty(items: [str]) -> Vec<str> {
     out
 }
 
-fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
     let raw_args = std.os.args()
     let action = parse_args(raw_args) catch {
         DustError.CliUsage { message } => {
@@ -163,48 +163,71 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             )
             let using_a_filter = !cfg.filter.is_empty() || !invert_patterns.is_empty()
 
-            let walked = walk(simplified_dirs, WalkOptions {
-                ignore_directories,
-                filter_patterns: cfg.filter,
-                invert_filter_patterns: invert_patterns,
-                allowed_filesystems,
-                mtime: cfg.mtime,
-                atime: cfg.atime,
-                ctime: cfg.ctime,
-                use_apparent_size: cfg.apparent_size,
-                by_filecount: cfg.filecount,
-                by_filetime: cfg.filetime,
-                ignore_hidden: cfg.ignore_hidden,
-                follow_links: cfg.dereference_links,
-                threads: cfg.threads,
-            }) catch {
-                err => {
+            let progress_fmt = cfg.output_format
+            let progress_enabled = should_enable_progress(ProgressConfig {
+                no_progress: cfg.no_progress,
+                output_json: cfg.output_json,
+            })
+            let progress = progress_new(progress_enabled)
+
+            let run_res: std.Result<(DisplayNode, RuntimeErrors), DustError> = scope {
+                let reporter = fork {
+                    run_progress_loop(progress, simplified_dirs, progress_fmt, PROGRESS_TICK_NS)
+                }
+                let work_res: std.Result<(DisplayNode, RuntimeErrors), DustError> = try {
+                    let walked = walk_with_progress(simplified_dirs, WalkOptions {
+                        ignore_directories,
+                        filter_patterns: cfg.filter,
+                        invert_filter_patterns: invert_patterns,
+                        allowed_filesystems,
+                        mtime: cfg.mtime,
+                        atime: cfg.atime,
+                        ctime: cfg.ctime,
+                        use_apparent_size: cfg.apparent_size,
+                        by_filecount: cfg.filecount,
+                        by_filetime: cfg.filetime,
+                        ignore_hidden: cfg.ignore_hidden,
+                        follow_links: cfg.dereference_links,
+                        threads: cfg.threads,
+                    }, progress)?
+
+                    progress_set_preparing(progress)
+                    let tree = if cfg.file_types {
+                        get_all_file_types(walked.roots, number_of_lines, cfg.filetime)
+                    } else {
+                        get_biggest(move walked.roots, AggregateOptions {
+                            min_size: cfg.min_size,
+                            only_dir: cfg.only_dir,
+                            only_file: cfg.only_file,
+                            number_of_lines,
+                            depth: cfg.depth,
+                            using_a_filter,
+                            short_paths: !cfg.full_paths,
+                            by_filetime: cfg.filetime,
+                            keep_collapsed,
+                        })
+                    }
+                    (tree, walked.errors)
+                }
+                progress_finish(progress)
+                let _ = std.tasks.Task.join_ok(move reporter)
+                work_res
+            }
+            progress_close(move progress)
+
+            let (tree, walk_errors) = match move run_res {
+                .Ok(pair) => pair
+                .Err(err) => {
                     print_dust_error(err)
                     return 1u8
                 }
             }
 
-            let tree = if cfg.file_types {
-                get_all_file_types(walked.roots, number_of_lines, cfg.filetime)
-            } else {
-                get_biggest(move walked.roots, AggregateOptions {
-                    min_size: cfg.min_size,
-                    only_dir: cfg.only_dir,
-                    only_file: cfg.only_file,
-                    number_of_lines,
-                    depth: cfg.depth,
-                    using_a_filter,
-                    short_paths: !cfg.full_paths,
-                    by_filetime: cfg.filetime,
-                    keep_collapsed,
-                })
-            }
-
-            let err_text = format_errors(walked.errors, cfg.print_errors)
+            let err_text = format_errors(walk_errors, cfg.print_errors)
             if !err_text.is_empty() {
                 let _ = write_stderr_raw(err_text)
             }
-            if tree.children.is_empty() && !walked.errors.file_not_found.is_empty() {
+            if tree.children.is_empty() && !walk_errors.file_not_found.is_empty() {
                 return 1u8
             }
 

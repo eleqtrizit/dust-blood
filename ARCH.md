@@ -32,24 +32,25 @@ Layer 2 (depends on Layers 0..1):
   src/config.blood     TOML config discovery/parsing (official `toml` pkg) + CLI merge
   src/aggregate.blood  Pure top-N max-heap selection (get_biggest) + file-type grouping (-t)
   src/display.blood    Pure tree/bar/screen-reader/LS_COLORS/JSON string rendering
+  src/progress.blood   Lock-free atomic progress state and live stderr spinner reporter (-P)
 
 Layer 3 (depends on Layers 0..2):
-  src/walker.blood     Path simplification, iterative/parallel directory walk, filtering, inode dedup
+  src/walker.blood     Path simplification, parallel DirFd/DirCursor/fstatat_in directory walk (-T), filtering, inode dedup
 
 Layer 4 (entry):
-  src/main.blood       Provides Host, Libc, PoolTasks; wires cli -> config -> walker -> aggregate -> display
+  src/main.blood       Provides Host, Libc, PoolTasks; wires cli -> config -> progress + walker -> aggregate -> display
 ```
 
 ## Data Flow
 
 1. `main` calls `cli.parse_args(std.os.args())` to get `CliAction` (`Help`, `Version`, or `Run { options }`).
 2. `config.load_and_resolve(cli_opts, local_midnight_epoch)` discovers/parses TOML config and merges CLI overrides into `ResolvedConfig`.
-3. `walker.simplify_dir_names` normalizes and deduplicates root paths; `walker.walk` traverses directories via `platform` (`std.os.DirFd` / `DirCursor` / `fstatat` / `statx`), applies walk-time filters, and runs `clean_inodes` hardlink deduplication.
-4. `aggregate.get_biggest` (or `aggregate.get_all_file_types` for `-t`) prunes the `Node` tree into a `DisplayNode` tree.
+3. `walker.simplify_dir_names` normalizes and deduplicates root paths; `main` spawns `progress.run_progress_loop` concurrently with `walker.walk_with_progress` (parallel `std.tasks.for_n_unordered` + `std.sync.Channel` + `DirFd`/`DirCursor`/`fstatat_in` for `-T > 1`, sequential for `-T 1`), applies walk-time filters, and runs deterministic `clean_inodes` hardlink deduplication.
+4. `aggregate.get_biggest` (or `aggregate.get_all_file_types` for `-t`) prunes the `Node` tree into a `DisplayNode` tree while progress displays `Preparing:`, then `progress.progress_finish` clears the stderr line before printing errors or results.
 5. `display.render_tree` (or `display.render_json` for `-j`) formats output to `str`, and `main` writes it to stdout via `std.sys.Stdio.write_out_no_sigpipe` (exiting 0 on `BrokenPipe`).
 
 ## Phased Rollout
 
 - **Phase 1 (MVP core parity):** Core CLI flags, POSIX stat (`st_blocks * 512` with NTFS cap), iterative walk, hardlink dedup, `-d`/`-n`/`-D`/`-F`/`-z`/`--collapse`, tree/bar/reverse/screen-reader/JSON rendering, exit codes 0/1/2.
 - **Phase 2 (Extended parity):** TOML config file loading, regex filtering (`-e`/`-v`/`-I`), time filtering (`-M`/`-A`/`-y`/`-m`), file-type grouping (`-t`), `--files-from`/`--files0-from`, `LS_COLORS`.
-- **Phase 3 (Concurrency & extras):** Parallel walking (`-T` with `std.tasks.PoolTasks`), stderr progress spinner (`-P`), Ctrl-C handling, Linux `--shared-blocks` (FIEMAP), `-S` deprecation warning.
+- **Phase 3 (Concurrency & extras):** Parallel walking (`-T` with `std.tasks.PoolTasks` + `DirFd`/`DirCursor`/`fstatat_in`), live stderr progress spinner (`-P`), `-S` deprecation warning. Remaining optional extras: Ctrl-C handler, Linux `--shared-blocks` (FIEMAP).

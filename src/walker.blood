@@ -2,6 +2,8 @@ namespace dustblood
 
 priv const WALKER_DAY_SECONDS: i64 = 86400i64
 priv const WALKER_MAX_EINTR_RETRIES: u64 = 999u64
+priv const WALKER_MAX_THREADS: u64 = 64u64
+priv const WALKER_DIR_BUF_CAP: u64 = 32768u64
 
 /// Traversal, sizing, and walk-time filter options.
 pub struct WalkOptions {
@@ -34,15 +36,38 @@ struct CompiledFilters {
     has_file_filter: bool,
 }
 
-struct WalkFrame {
+struct SubdirEntry {
+    dir_path: str,
+    raw_path: Vec<u8>,
+    meta: EntryMeta,
+}
+
+struct SeqFrame {
+    dir_path: str,
+    depth: u64,
+    meta: EntryMeta,
+    subdirs: Vec<SubdirEntry>,
+    children: Vec<Node>,
+    has_ancestor: bool,
+}
+
+struct DirJob {
+    dir_id: u64,
+    parent_id: Option<u64>,
     dir_path: str,
     raw_path: Vec<u8>,
     depth: u64,
     meta: EntryMeta,
-    entries: Vec<RawDirEntry>,
-    next_idx: u64,
-    children: Vec<Node>,
-    ancestor_id: Option<InodeDevice>,
+    ancestors: Vec<InodeDevice>,
+}
+
+struct DirResult {
+    dir_id: u64,
+    parent_id: Option<u64>,
+    dir_path: str,
+    depth: u64,
+    meta: EntryMeta,
+    files: Vec<Node>,
 }
 
 /// Normalizes a path by collapsing duplicate separators, interior `.` segments, and trailing
@@ -96,9 +121,30 @@ priv fn walker_is_a_parent_of(parent: str, child: str) -> bool {
     child.len() > parent.len() && child.byte(parent.len()) == 47u8
 }
 
+priv fn has_ancestor_in_set(path: str, seen: Set<str>) -> bool {
+    let n = path.len()
+    if n <= 1u64 {
+        return false
+    }
+    if path.byte(0u64) == 47u8 && seen.contains("/") {
+        return true
+    }
+    let i: u64 = 1u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            if seen.contains(path[0u64..i]) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Normalizes, deduplicates, and removes descendant paths covered by an ancestor in `dirs`.
 pub fn simplify_dir_names(dirs: [str]) -> Vec<str> {
-    let kept: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let unique: Vec<str> = []
     for d in dirs {
         if d.is_empty() {
             continue
@@ -107,22 +153,18 @@ pub fn simplify_dir_names(dirs: [str]) -> Vec<str> {
         if norm.is_empty() {
             continue
         }
-        let can_add = true
-        let next_kept: Vec<str> = []
-        for existing in kept {
-            if existing == norm || walker_is_a_parent_of(existing, norm) {
-                can_add = false
-                next_kept.push(existing.clone())
-            } else if walker_is_a_parent_of(norm, existing) {
-                continue
-            } else {
-                next_kept.push(existing.clone())
-            }
+        if seen.insert(norm.clone()) {
+            unique.push(move norm)
         }
-        if can_add {
-            next_kept.push(norm)
+    }
+    if unique.len() <= 1u64 {
+        return unique
+    }
+    let kept: Vec<str> = Vec.with_capacity(unique.len())
+    for p in unique {
+        if !has_ancestor_in_set(p, seen) {
+            kept.push(p.clone())
         }
-        kept = next_kept
     }
     kept
 }
@@ -389,6 +431,82 @@ priv fn walker_saturating_add_u64(a: u64, b: u64) -> u64 {
     }
 }
 
+priv fn walker_stat_blksize(st: std.sys.CStat) -> u64 {
+    if std.os.linux() {
+        let raw = st.words[7]
+        if raw > 0i64 {
+            let v = raw.to_u64()
+            if v <= 67108864u64 {
+                return v
+            }
+            let lo = v & 0xffff_ffffu64
+            if lo > 0u64 {
+                return lo
+            }
+        }
+    }
+    4096u64
+}
+
+priv fn walker_entry_meta_from_cstat(st: std.sys.CStat, use_apparent_size: bool) -> EntryMeta {
+    let meta = std.sys.stat_meta(st)
+    let file_size = std.num.max(0i64, std.sys.stat_size(st)).to_u64()
+    let size = if use_apparent_size {
+        file_size
+    } else {
+        let blocks = std.num.max(0i64, std.sys.stat_blocks(st)).to_u64()
+        allocated_size_with_ntfs_cap(file_size, blocks, walker_stat_blksize(st))
+    }
+    let mtime = std.sys.stat_mtime(st).sec
+    let atime = std.sys.stat_atime(st).sec
+    let ctime = std.sys.stat_ctime(st).sec
+    let ino = std.sys.stat_ino(st)
+    let dev = std.sys.stat_dev(st)
+    let is_dir = meta.kind == std.sys.FileKind.Dir
+    let is_file = meta.kind == std.sys.FileKind.File
+    let is_symlink = meta.kind == std.sys.FileKind.Symlink
+    EntryMeta {
+        size,
+        inode_device: .Some(InodeDevice { ino, dev }),
+        times: FileTimes { mtime, atime, ctime },
+        is_dir,
+        is_file,
+        is_symlink,
+    }
+}
+
+priv fn record_dir_errno(err: std.os.Errno, dir_path: str, mut errors: RuntimeErrors) {
+    if err.code == std.os.EACCES || err.code == std.os.EPERM || err.code == std.os.EINVAL {
+        let _ = errors.no_permissions.insert(dir_path.clone())
+    } else if err.code == std.os.ENOENT || err.code == std.os.ENOTDIR {
+        let _ = errors.file_not_found.insert(dir_path.clone())
+    } else {
+        let _ = errors.unknown_error.insert(err.message())
+    }
+}
+
+priv fn ancestors_contains(ancestors: [InodeDevice], target: InodeDevice) -> bool {
+    for a in ancestors {
+        if a == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_runtime_errors(mut dst: RuntimeErrors, src: RuntimeErrors) {
+    for p in src.no_permissions.items_view() {
+        dst.no_permissions.insert(p.clone())
+    }
+    for p in src.file_not_found.items_view() {
+        dst.file_not_found.insert(p.clone())
+    }
+    for p in src.unknown_error.items_view() {
+        dst.unknown_error.insert(p.clone())
+    }
+    dst.interrupted_count = walker_saturating_add_u64(dst.interrupted_count, src.interrupted_count)
+}
+
 fn node_from_meta(
     path: str,
     move children: Vec<Node>,
@@ -426,82 +544,256 @@ fn node_from_meta(
     }
 }
 
-fn list_dir_with_errors(dir_path: str, mut errors: RuntimeErrors) -> Vec<RawDirEntry> needs { std.os.Libc } {
+fn scan_directory(
+    dir_path: str,
+    dir_raw: [u8],
+    dir_depth: u64,
+    dir_meta: EntryMeta,
+    ancestors: [InodeDevice],
+    opts: WalkOptions,
+    compiled: CompiledFilters,
+    mut dir_buf: std.bytes.Bytes,
+    mut files_out: Vec<Node>,
+    mut subdirs_out: Vec<SubdirEntry>,
+    mut errors: RuntimeErrors,
+    eintr_counter: std.sync.Atomic<u64>,
+    progress: ProgressState,
+) needs { std.os.Libc } {
+    let needs_metadata = !opts.allowed_filesystems.is_empty() || compiled.has_time_filter
+    let has_ignore_dirs = !opts.ignore_directories.is_empty()
+    let has_fs_limit = !opts.allowed_filesystems.is_empty()
+    let progress_on = progress_is_enabled(progress)
+    let stat_flags = if opts.follow_links { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let parent_dev = match dir_meta.inode_device {
+        .Some(id) => id.dev
+        .None => 0u64
+    }
+    let st = std.sys.CStat { words: [0i64; 18] }
+    let target_st = std.sys.CStat { words: [0i64; 18] }
+
     while true {
-        match try list_dir_entries(dir_path) {
-            .Ok(entries) => return entries
-            .Err(DirListError.Interrupted) => {
-                errors.interrupted_count += 1u64
-                if errors.interrupted_count > WALKER_MAX_EINTR_RETRIES {
-                    return []
+        let dir = std.os.DirFd.open_dir_bytes(dir_raw) catch {
+            err => {
+                if err.code == std.os.EINTR {
+                    errors.interrupted_count += 1u64
+                    let total_eintr = eintr_counter.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+                    if total_eintr > WALKER_MAX_EINTR_RETRIES {
+                        return ()
+                    }
+                    continue
                 }
-                continue
-            }
-            .Err(DirListError.PermissionDenied) => {
-                errors.no_permissions.insert(dir_path.clone())
-                return []
-            }
-            .Err(DirListError.NotFound) => {
-                errors.file_not_found.insert(dir_path.clone())
-                return []
-            }
-            .Err(DirListError.Other { message, .. }) => {
-                errors.unknown_error.insert(message)
-                return []
+                record_dir_errno(err, dir_path, mut errors)
+                return ()
             }
         }
+
+        let files_mark = files_out.len()
+        let subdirs_mark = subdirs_out.len()
+        let dir_files: u64 = 0u64
+        let dir_bytes: u64 = 0u64
+        let cur = std.os.DirCursor.new()
+        let interrupted = false
+
+        while true {
+            let next_opt = cur.next(dir, mut dir_buf, WALKER_DIR_BUF_CAP) catch {
+                err => {
+                    if err.code == std.os.EINTR {
+                        interrupted = true
+                    } else {
+                        record_dir_errno(err, dir_path, mut errors)
+                    }
+                    break
+                }
+            }
+            let .Some(ent) = next_opt else { break }
+
+            let name_slice = dir_buf.view_of()[ent.name_off..ent.name_off + ent.name_len]
+            if opts.ignore_hidden && !name_slice.is_empty() && name_slice[0] == 46u8 {
+                continue
+            }
+
+            let entry_name = decode_utf8_lossy(name_slice)
+            let child_path = join_child_path(dir_path, entry_name)
+
+            if has_ignore_dirs && is_ignored_path(child_path, opts.ignore_directories, compiled.has_abs_ignore) {
+                continue
+            }
+
+            let meta = if opts.by_filecount
+                && !opts.follow_links
+                && !needs_metadata
+                && (ent.dtype == 8u8 || ent.dtype == 10u8)
+            {
+                EntryMeta {
+                    size: 0u64,
+                    inode_device: .Some(InodeDevice { ino: ent.ino, dev: parent_dev }),
+                    times: FileTimes { mtime: 0i64, atime: 0i64, ctime: 0i64 },
+                    is_dir: false,
+                    is_file: ent.dtype == 8u8,
+                    is_symlink: ent.dtype == 10u8,
+                }
+            } else {
+                let st_res = try dir.fstatat_in(dir_buf, ent.name_off, ent.name_len, mut st, stat_flags)
+                if st_res.is_err() {
+                    continue
+                }
+                walker_entry_meta_from_cstat(st, opts.use_apparent_size)
+            }
+
+            if has_fs_limit {
+                if meta.inode_device is .Some(id) {
+                    if !opts.allowed_filesystems.contains(id.dev) {
+                        continue
+                    }
+                }
+            }
+
+            if compiled.has_file_filter {
+                let is_file_for_filter = if meta.is_file {
+                    true
+                } else if meta.is_symlink && !opts.follow_links {
+                    let target_res = try dir.fstatat_in(dir_buf, ent.name_off, ent.name_len, mut target_st, 0i32)
+                    match target_res {
+                        .Ok(_) => std.sys.stat_meta(target_st).kind == std.sys.FileKind.File
+                        .Err(_) => false
+                    }
+                } else {
+                    false
+                }
+
+                if is_file_for_filter {
+                    if compiled.has_time_filter && matches_any_time_filter_exclusion(opts, meta.times) {
+                        continue
+                    }
+                    if !compiled.filters.is_empty() && is_filtered_out_due_to_regex(compiled.filters, child_path) {
+                        continue
+                    }
+                    if !compiled.invert_filters.is_empty() && is_filtered_out_due_to_invert_regex(compiled.invert_filters, child_path) {
+                        continue
+                    }
+                }
+            }
+
+            if meta.is_dir {
+                let is_cycle = if opts.follow_links {
+                    match meta.inode_device {
+                        .Some(id) => ancestors_contains(ancestors, id)
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+                if is_cycle {
+                    let leaf = node_from_meta(child_path, [], meta, dir_depth + 1u64, opts, compiled)
+                    files_out.push(move leaf)
+                    continue
+                }
+                let child_raw = join_child_raw_path(dir_raw, name_slice)
+                subdirs_out.push(SubdirEntry {
+                    dir_path: child_path,
+                    raw_path: child_raw,
+                    meta,
+                })
+            } else {
+                let file_node = node_from_meta(child_path, [], meta, dir_depth, opts, compiled)
+                if progress_on {
+                    dir_files += 1u64
+                    dir_bytes = walker_saturating_add_u64(dir_bytes, file_node.size)
+                }
+                files_out.push(move file_node)
+            }
+        }
+
+        dir.close_quiet()
+
+        if interrupted {
+            while files_out.len() > files_mark {
+                let _ = files_out.pop() catch { NotFound => break }
+            }
+            while subdirs_out.len() > subdirs_mark {
+                let _ = subdirs_out.pop() catch { NotFound => break }
+            }
+            errors.interrupted_count += 1u64
+            let total_eintr = eintr_counter.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+            if total_eintr > WALKER_MAX_EINTR_RETRIES {
+                return ()
+            }
+            continue
+        }
+
+        if progress_on {
+            progress_record_dir(progress)
+            if dir_files > 0u64 {
+                for _ in 0..dir_files {
+                    progress_record_file(progress, 0u64)
+                }
+            }
+            if dir_bytes > 0u64 {
+                progress_record_bytes(progress, dir_bytes)
+            }
+        }
+        return ()
     }
-    []
 }
 
-fn walk_single_root(
+fn walk_single_root_seq(
     root_dir: str,
+    root_meta: EntryMeta,
     opts: WalkOptions,
     compiled: CompiledFilters,
     mut errors: RuntimeErrors,
+    progress: ProgressState,
 ) -> Option<Node> needs { std.os.Libc } {
-    let root_is_symlink = is_symlink_path(root_dir)
-    let root_meta_opt = stat_entry(root_dir, opts.use_apparent_size, root_is_symlink)
-    let .Some(root_meta) = root_meta_opt else {
-        errors.file_not_found.insert(root_dir.clone())
-        return .None
-    }
-
-    if !root_meta.is_dir {
-        if !root_meta.is_file {
-            errors.file_not_found.insert(root_dir.clone())
+    let dir_buf = std.bytes.Bytes.with_capacity(WALKER_DIR_BUF_CAP)
+    let eintr_counter = std.sync.Atomic.new(errors.interrupted_count)
+    let ancestors: Vec<InodeDevice> = []
+    let root_has_anc = if opts.follow_links {
+        match root_meta.inode_device {
+            .Some(aid) => {
+                ancestors.push(aid)
+                true
+            }
+            .None => false
         }
-        return .Some(node_from_meta(root_dir, [], root_meta, 0u64, opts, compiled))
+    } else {
+        false
     }
 
-    let root_entries = list_dir_with_errors(root_dir, mut errors)
-    let ancestors: Set<InodeDevice> = Set.new()
-    let root_anc: Option<InodeDevice> = if opts.follow_links { root_meta.inode_device } else { .None }
-    if root_anc is .Some(aid) {
-        ancestors.insert(aid)
-    }
+    let root_files: Vec<Node> = []
+    let root_subdirs: Vec<SubdirEntry> = []
+    scan_directory(
+        root_dir,
+        std.bytes.of_str(root_dir),
+        0u64,
+        root_meta,
+        ancestors,
+        opts,
+        compiled,
+        mut dir_buf,
+        mut root_files,
+        mut root_subdirs,
+        mut errors,
+        eintr_counter,
+        progress,
+    )
 
-    let stack: Vec<WalkFrame> = []
-    stack.push(WalkFrame {
+    let stack: Vec<SeqFrame> = []
+    stack.push(SeqFrame {
         dir_path: root_dir.clone(),
-        raw_path: std.bytes.of_str(root_dir),
         depth: 0u64,
         meta: root_meta,
-        entries: root_entries,
-        next_idx: 0u64,
-        children: [],
-        ancestor_id: root_anc,
+        subdirs: root_subdirs,
+        children: root_files,
+        has_ancestor: root_has_anc,
     })
 
-    let needs_metadata = !opts.allowed_filesystems.is_empty() || compiled.has_time_filter
     let finished_root: Option<Node> = .None
-
     while !stack.is_empty() {
         let top_idx = stack.len() - 1u64
-        if stack[top_idx].next_idx >= stack[top_idx].entries.len() {
+        if stack[top_idx].subdirs.is_empty() {
             let frame = stack.pop() catch { NotFound => break }
-            if frame.ancestor_id is .Some(aid) {
-                ancestors.remove(aid)
+            if frame.has_ancestor {
+                let _ = ancestors.pop() catch { NotFound => InodeDevice { ino: 0u64, dev: 0u64 } }
             }
             let dir_node = node_from_meta(
                 frame.dir_path,
@@ -521,120 +813,300 @@ fn walk_single_root(
             continue
         }
 
-        let idx = stack[top_idx].next_idx
-        stack[top_idx].next_idx = idx + 1u64
-
-        let entry_name = stack[top_idx].entries[idx].name.clone()
-        let entry_raw = stack[top_idx].entries[idx].raw_name.clone()
-        let entry_kind = stack[top_idx].entries[idx].kind
-        let entry_ino = stack[top_idx].entries[idx].ino
-        let parent_depth = stack[top_idx].depth
-        let parent_dev = match stack[top_idx].meta.inode_device {
-            .Some(id) => id.dev
-            .None => 0u64
-        }
-
-        if opts.ignore_hidden && entry_name.starts_with(".") {
-            continue
-        }
-
-        let child_path = join_child_path(stack[top_idx].dir_path, entry_name)
-        if !opts.ignore_directories.is_empty() && is_ignored_path(child_path, opts.ignore_directories, compiled.has_abs_ignore) {
-            continue
-        }
-
-        let child_raw = join_child_raw_path(stack[top_idx].raw_path, entry_raw)
-
-        let meta = if opts.by_filecount
-            && !opts.follow_links
-            && !needs_metadata
-            && (entry_kind == std.sys.FileKind.File || entry_kind == std.sys.FileKind.Symlink)
-        {
-            EntryMeta {
-                size: 0u64,
-                inode_device: .Some(InodeDevice { ino: entry_ino, dev: parent_dev }),
-                times: FileTimes { mtime: 0i64, atime: 0i64, ctime: 0i64 },
-                is_dir: false,
-                is_file: entry_kind == std.sys.FileKind.File,
-                is_symlink: entry_kind == std.sys.FileKind.Symlink,
+        let sub = stack[top_idx].subdirs.pop() catch { NotFound => continue }
+        let child_depth = stack[top_idx].depth + 1u64
+        let child_has_anc = if opts.follow_links {
+            match sub.meta.inode_device {
+                .Some(aid) => {
+                    ancestors.push(aid)
+                    true
+                }
+                .None => false
             }
         } else {
-            let .Some(m) = stat_entry_bytes(child_raw, opts.use_apparent_size, opts.follow_links) else {
-                continue
-            }
-            m
+            false
         }
 
-        if !opts.allowed_filesystems.is_empty() {
-            if meta.inode_device is .Some(id) {
-                if !opts.allowed_filesystems.contains(id.dev) {
-                    continue
-                }
-            }
+        let child_files: Vec<Node> = []
+        let child_subdirs: Vec<SubdirEntry> = []
+        scan_directory(
+            sub.dir_path,
+            sub.raw_path,
+            child_depth,
+            sub.meta,
+            ancestors,
+            opts,
+            compiled,
+            mut dir_buf,
+            mut child_files,
+            mut child_subdirs,
+            mut errors,
+            eintr_counter,
+            progress,
+        )
+
+        stack.push(SeqFrame {
+            dir_path: sub.dir_path,
+            depth: child_depth,
+            meta: sub.meta,
+            subdirs: child_subdirs,
+            children: child_files,
+            has_ancestor: child_has_anc,
+        })
+    }
+
+    let _ = std.sync.Atomic.into_inner(move eintr_counter)
+    finished_root
+}
+
+fn assemble_dir_tree(
+    move batches: Vec<Vec<DirResult>>,
+    total_dirs: u64,
+    opts: WalkOptions,
+    compiled: CompiledFilters,
+) -> Option<Node> {
+    let flat: Vec<DirResult> = Vec.with_capacity(total_dirs)
+    while !batches.is_empty() {
+        let batch = batches.pop() catch { NotFound => break }
+        while !batch.is_empty() {
+            let item = batch.pop() catch { NotFound => break }
+            flat.push(move item)
         }
+    }
+    if flat.is_empty() {
+        return .None
+    }
 
-        if compiled.has_file_filter {
-            let is_file_for_filter = if meta.is_file {
-                true
-            } else if meta.is_symlink && !opts.follow_links {
-                match stat_entry_bytes(child_raw, false, true) {
-                    .Some(target_meta) => target_meta.is_file
-                    .None => false
-                }
-            } else {
-                false
-            }
-
-            if is_file_for_filter {
-                if compiled.has_time_filter && matches_any_time_filter_exclusion(opts, meta.times) {
-                    continue
-                }
-                if !compiled.filters.is_empty() && is_filtered_out_due_to_regex(compiled.filters, child_path) {
-                    continue
-                }
-                if !compiled.invert_filters.is_empty() && is_filtered_out_due_to_invert_regex(compiled.invert_filters, child_path) {
-                    continue
-                }
-            }
-        }
-
-        if meta.is_dir {
-            let is_cycle = if opts.follow_links {
-                match meta.inode_device {
-                    .Some(id) => ancestors.contains(id)
-                    .None => false
-                }
-            } else {
-                false
-            }
-            if is_cycle {
-                let leaf = node_from_meta(child_path, [], meta, parent_depth + 1u64, opts, compiled)
-                stack[top_idx].children.push(move leaf)
-                continue
-            }
-
-            let child_entries = list_dir_with_errors(child_path, mut errors)
-            let child_anc: Option<InodeDevice> = if opts.follow_links { meta.inode_device } else { .None }
-            if child_anc is .Some(aid) {
-                ancestors.insert(aid)
-            }
-            stack.push(WalkFrame {
-                dir_path: child_path,
-                raw_path: child_raw,
-                depth: parent_depth + 1u64,
-                meta,
-                entries: child_entries,
-                next_idx: 0u64,
-                children: [],
-                ancestor_id: child_anc,
-            })
+    flat.sort_by { a, b =>
+        if a.depth < b.depth {
+            Ordering.Less
+        } else if a.depth > b.depth {
+            Ordering.Greater
+        } else if a.dir_id < b.dir_id {
+            Ordering.Less
+        } else if a.dir_id > b.dir_id {
+            Ordering.Greater
         } else {
-            let file_node = node_from_meta(child_path, [], meta, parent_depth, opts, compiled)
-            stack[top_idx].children.push(move file_node)
+            Ordering.Equal
         }
     }
 
+    let children_by_dir: Vec<Vec<Node>> = Vec.with_capacity(total_dirs)
+    for _ in 0..total_dirs {
+        children_by_dir.push([])
+    }
+
+    let finished_root: Option<Node> = .None
+    while !flat.is_empty() {
+        let res = flat.pop() catch { NotFound => break }
+        let sub_children = Vec.replace(mut children_by_dir, res.dir_id, []) catch { NotFound => [] }
+        let merged_children = if sub_children.is_empty() {
+            res.files
+        } else {
+            let files = res.files
+            while !files.is_empty() {
+                let f = files.pop() catch { NotFound => break }
+                sub_children.push(move f)
+            }
+            sub_children
+        }
+        let dir_node = node_from_meta(
+            res.dir_path,
+            move merged_children,
+            res.meta,
+            res.depth,
+            opts,
+            compiled,
+        )
+        match res.parent_id {
+            .Some(pid) => children_by_dir[pid].push(move dir_node)
+            .None => finished_root = .Some(dir_node)
+        }
+    }
     finished_root
+}
+
+fn walk_single_root_par(
+    root_dir: str,
+    root_meta: EntryMeta,
+    opts: WalkOptions,
+    compiled: CompiledFilters,
+    mut errors: RuntimeErrors,
+    num_workers: u64,
+    progress: ProgressState,
+) -> Option<Node> needs { std.os.Libc, std.tasks.Tasks } {
+    let work_ch: std.sync.Channel<DirJob> = std.sync.Channel.new(0u64)
+    let in_flight = std.sync.Atomic.new(1u64)
+    let next_dir_id = std.sync.Atomic.new(1u64)
+    let eintr_counter = std.sync.Atomic.new(errors.interrupted_count)
+    let results_mutex = std.sync.Mutex.new<Vec<Vec<DirResult>>>([])
+    let errors_mutex = std.sync.Mutex.new<RuntimeErrors>(runtime_errors_new())
+
+    let root_ancestors: Vec<InodeDevice> = []
+    if opts.follow_links {
+        if root_meta.inode_device is .Some(aid) {
+            root_ancestors.push(aid)
+        }
+    }
+
+    let root_job = DirJob {
+        dir_id: 0u64,
+        parent_id: .None,
+        dir_path: root_dir.clone(),
+        raw_path: std.bytes.of_str(root_dir),
+        depth: 0u64,
+        meta: root_meta,
+        ancestors: root_ancestors,
+    }
+    let _ = work_ch.try_send(move root_job)
+
+    std.tasks.for_n_unordered(num_workers, num_workers) { _worker_idx =>
+        let dir_buf = std.bytes.Bytes.with_capacity(WALKER_DIR_BUF_CAP)
+        let local_results: Vec<DirResult> = []
+        let local_errors = runtime_errors_new()
+
+        while true {
+            let job = work_ch.recv() catch {
+                std.sync.ChannelClosed => break
+            }
+            let local_files: Vec<Node> = []
+            let local_subdirs: Vec<SubdirEntry> = []
+            scan_directory(
+                job.dir_path,
+                job.raw_path,
+                job.depth,
+                job.meta,
+                job.ancestors,
+                opts,
+                compiled,
+                mut dir_buf,
+                mut local_files,
+                mut local_subdirs,
+                mut local_errors,
+                eintr_counter,
+                progress,
+            )
+
+            let child_depth = job.depth + 1u64
+            while !local_subdirs.is_empty() {
+                let sub = local_subdirs.pop() catch { NotFound => break }
+                let child_id = next_dir_id.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                let child_anc: Vec<InodeDevice> = if opts.follow_links {
+                    let anc = job.ancestors.clone()
+                    if sub.meta.inode_device is .Some(aid) {
+                        anc.push(aid)
+                    }
+                    anc
+                } else {
+                    []
+                }
+                let _ = in_flight.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                let child_job = DirJob {
+                    dir_id: child_id,
+                    parent_id: .Some(job.dir_id),
+                    dir_path: sub.dir_path,
+                    raw_path: sub.raw_path,
+                    depth: child_depth,
+                    meta: sub.meta,
+                    ancestors: child_anc,
+                }
+                let _ = work_ch.try_send(move child_job)
+            }
+
+            local_results.push(DirResult {
+                dir_id: job.dir_id,
+                parent_id: job.parent_id,
+                dir_path: job.dir_path,
+                depth: job.depth,
+                meta: job.meta,
+                files: local_files,
+            })
+
+            let prev = in_flight.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+            if prev == 1u64 {
+                std.sync.Channel.close(work_ch)
+            }
+        }
+
+        if !local_results.is_empty() {
+            results_mutex.with { mut batches =>
+                batches.push(move local_results)
+            }
+        }
+        let has_local_errs = !local_errors.no_permissions.is_empty()
+            || !local_errors.file_not_found.is_empty()
+            || !local_errors.unknown_error.is_empty()
+            || local_errors.interrupted_count > 0u64
+        if has_local_errs {
+            errors_mutex.with { mut shared_errs =>
+                merge_runtime_errors(mut shared_errs, local_errors)
+            }
+        }
+    }
+
+    std.sync.Channel.release(move work_ch)
+    let _ = std.sync.Atomic.into_inner(move in_flight)
+    let total_dirs = std.sync.Atomic.into_inner(move next_dir_id)
+    let _ = std.sync.Atomic.into_inner(move eintr_counter)
+    let batches = std.sync.Mutex.into_inner(move results_mutex)
+    let worker_errors = std.sync.Mutex.into_inner(move errors_mutex)
+    merge_runtime_errors(mut errors, worker_errors)
+
+    assemble_dir_tree(move batches, total_dirs, opts, compiled)
+}
+
+fn effective_worker_count(threads: Option<u64>) -> u64 needs { std.os.Libc } {
+    let requested = match threads {
+        .Some(n) => if n == 0u64 { std.os.cpu_count() } else { n }
+        .None => std.os.cpu_count()
+    }
+    std.num.clamp(requested, 1u64, WALKER_MAX_THREADS)
+}
+
+fn walk_single_root(
+    root_dir: str,
+    opts: WalkOptions,
+    compiled: CompiledFilters,
+    mut errors: RuntimeErrors,
+    num_workers: u64,
+    progress: ProgressState,
+) -> Option<Node> needs { std.os.Libc, std.tasks.Tasks } {
+    let root_is_symlink = is_symlink_path(root_dir)
+    let root_meta_opt = stat_entry(root_dir, opts.use_apparent_size, root_is_symlink)
+    let .Some(root_meta) = root_meta_opt else {
+        errors.file_not_found.insert(root_dir.clone())
+        return .None
+    }
+
+    if !root_meta.is_dir {
+        if !root_meta.is_file {
+            errors.file_not_found.insert(root_dir.clone())
+        }
+        let leaf = node_from_meta(root_dir, [], root_meta, 0u64, opts, compiled)
+        progress_record_file(progress, leaf.size)
+        return .Some(leaf)
+    }
+
+    if num_workers <= 1u64 {
+        return walk_single_root_seq(
+            root_dir,
+            root_meta,
+            opts,
+            compiled,
+            mut errors,
+            progress,
+        )
+    }
+
+    walk_single_root_par(
+        root_dir,
+        root_meta,
+        opts,
+        compiled,
+        mut errors,
+        num_workers,
+        progress,
+    )
 }
 
 fn sort_by_inode(a: Node, b: Node) -> Ordering {
@@ -684,16 +1156,11 @@ fn clean_inodes(move node: Node, mut inodes: Set<InodeDevice>, opts: WalkOptions
     }
 
     let sorted_children = node.children
-    sorted_children.sort_by { a, b => sort_by_inode(a, b) }
-    let rev_children: Vec<Node> = []
-    while !sorted_children.is_empty() {
-        let c = sorted_children.pop() catch { NotFound => break }
-        rev_children.push(move c)
-    }
+    sorted_children.sort_by { a, b => sort_by_inode(b, a) }
 
-    let new_children: Vec<Node> = []
-    while !rev_children.is_empty() {
-        let child = rev_children.pop() catch { NotFound => break }
+    let new_children: Vec<Node> = Vec.with_capacity(sorted_children.len())
+    while !sorted_children.is_empty() {
+        let child = sorted_children.pop() catch { NotFound => break }
         if clean_inodes(move child, mut inodes, opts) is .Some(cleaned) {
             new_children.push(move cleaned)
         }
@@ -726,17 +1193,28 @@ fn clean_inodes(move node: Node, mut inodes: Set<InodeDevice>, opts: WalkOptions
     })
 }
 
-/// Traverses `dirs`, applying walk-time filters and bottom-up hardlink deduplication.
+/// Traverses `dirs` with live `ProgressState` updates, applying walk-time filters and bottom-up
+/// hardlink deduplication.
 ///
+/// Updates `progress` lock-free across worker threads. When `progress` is disabled, reporting is a
+/// zero-atomic-contention no-op.
 /// Fails with `DustError.InvalidRegex` if any filter pattern fails to compile.
-pub fn walk(dirs: [str], opts: WalkOptions) -> WalkResult needs { std.sys.Fs, std.os.Libc } fails { DustError } {
+pub fn walk_with_progress(
+    dirs: [str],
+    opts: WalkOptions,
+    progress: ProgressState,
+) -> WalkResult needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { DustError } {
     let compiled = compile_filters(opts)?
     let errors = runtime_errors_new()
     let inodes: Set<InodeDevice> = Set.new()
     let roots: Vec<Node> = []
+    let num_workers = effective_worker_count(opts.threads)
 
-    for d in dirs {
-        if walk_single_root(d, opts, compiled, mut errors) is .Some(raw_root) {
+    for i in 0..dirs.len() {
+        let d = dirs[i]
+        progress_reset_root(progress, i)
+        if walk_single_root(d, opts, compiled, mut errors, num_workers, progress) is .Some(raw_root) {
+            progress_set_preparing(progress)
             if clean_inodes(move raw_root, mut inodes, opts) is .Some(cleaned) {
                 roots.push(move cleaned)
             }
@@ -744,4 +1222,14 @@ pub fn walk(dirs: [str], opts: WalkOptions) -> WalkResult needs { std.sys.Fs, st
     }
 
     WalkResult { roots, errors }
+}
+
+/// Traverses `dirs`, applying walk-time filters and bottom-up hardlink deduplication.
+///
+/// Fails with `DustError.InvalidRegex` if any filter pattern fails to compile.
+priv fn walk(dirs: [str], opts: WalkOptions) -> WalkResult needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { DustError } {
+    let progress = progress_new(false)
+    let res = walk_with_progress(dirs, opts, progress)?
+    progress_close(move progress)
+    res
 }

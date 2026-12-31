@@ -235,7 +235,7 @@ pub fn decode_utf8_lossy(raw: [u8]) -> str {
     }
 }
 
-fn kind_from_dtype(dtype: u8) -> std.sys.FileKind {
+priv fn kind_from_dtype(dtype: u8) -> std.sys.FileKind {
     if dtype == 4u8 {
         return std.sys.FileKind.Dir
     }
@@ -251,7 +251,7 @@ fn kind_from_dtype(dtype: u8) -> std.sys.FileKind {
 /// Lists entries of directory `path` via `DirFd` + `DirCursor` (`getdents64`) with EINTR retry.
 ///
 /// Preserves exact OS bytes in `raw_name` and lossy UTF-8 in `name`. Skips `.` and `..`.
-pub fn list_dir_entries(path: str) -> Vec<RawDirEntry> needs { std.os.Libc } fails { DirListError } {
+priv fn list_dir_entries(path: str) -> Vec<RawDirEntry> needs { std.os.Libc } fails { DirListError } {
     let raw_path = std.bytes.of_str(path)
     let retries: u64 = 0u64
     while retries < 64u64 {

@@ -1,0 +1,231 @@
+namespace dustblood
+
+test "spinner_char cycles through four ASCII frames" {
+    assert spinner_char(0u64) == "-"
+    assert spinner_char(1u64) == "\\"
+    assert spinner_char(2u64) == "|"
+    assert spinner_char(3u64) == "/"
+    assert spinner_char(4u64) == "-"
+    assert spinner_char(7u64) == "/"
+}
+
+test "format_progress_line matches dust Indexing and Preparing layout" {
+    let idx_snap = ProgressSnapshot {
+        path: "/tmp/demo",
+        bytes_seen: 1536u64,
+        num_files: 42u64,
+        num_dirs: 3u64,
+        root_index: 0u64,
+        op: ProgressOp.Indexing,
+    }
+    assert format_progress_line(idx_snap, 0u64, OutputFormat.AutoIec) == "Indexing: /tmp/demo 42 files, 1.5Ki ... -"
+    assert format_progress_line(idx_snap, 1u64, OutputFormat.Si) == "Indexing: /tmp/demo 42 files, 1.5K ... \\"
+
+    let prep_snap = ProgressSnapshot {
+        path: "/tmp/demo",
+        bytes_seen: 2097152u64,
+        num_files: 42u64,
+        num_dirs: 3u64,
+        root_index: 0u64,
+        op: ProgressOp.Preparing,
+    }
+    assert format_progress_line(prep_snap, 2u64, OutputFormat.AutoIec) == "Preparing: /tmp/demo 2.0Mi ... |"
+
+    let empty_path_snap = ProgressSnapshot {
+        path: "",
+        bytes_seen: 512u64,
+        num_files: 1u64,
+        num_dirs: 0u64,
+        root_index: 0u64,
+        op: ProgressOp.Indexing,
+    }
+    assert format_progress_line(empty_path_snap, 3u64, OutputFormat.Bytes) == "Indexing: 1 files, 512B ... /"
+
+    let done_snap = ProgressSnapshot {
+        path: "/tmp/demo",
+        bytes_seen: 100u64,
+        num_files: 1u64,
+        num_dirs: 0u64,
+        root_index: 0u64,
+        op: ProgressOp.Done,
+    }
+    assert format_progress_line(done_snap, 0u64, OutputFormat.AutoIec) == ""
+    assert format_progress_tick(done_snap, 0u64, OutputFormat.AutoIec) == ""
+}
+
+test "progress_clear_sequence and format_progress_tick emit ANSI clear prefix" {
+    let clear = progress_clear_sequence()
+    assert clear.len() == 5u64
+    assert clear.byte(0u64) == 13u8
+    assert clear.byte(1u64) == 27u8
+    assert clear.byte(2u64) == 91u8
+    assert clear.byte(3u64) == 50u8
+    assert clear.byte(4u64) == 75u8
+
+    let snap = ProgressSnapshot {
+        path: ".",
+        bytes_seen: 1024u64,
+        num_files: 2u64,
+        num_dirs: 1u64,
+        root_index: 0u64,
+        op: ProgressOp.Indexing,
+    }
+    let tick = format_progress_tick(snap, 0u64, OutputFormat.AutoIec)
+    assert tick == "${clear}Indexing: . 2 files, 1.0Ki ... -"
+}
+
+test "atomic progress updates, phase transitions, and reset work" {
+    let roots: Vec<str> = ["/data", "/other"]
+    let state = progress_new(true)
+    assert progress_is_enabled(state)
+    assert !progress_is_done(state)
+
+    progress_reset_root(state, 0u64)
+    progress_record_file(state, 1024u64)
+    progress_record_file(state, 2048u64)
+    progress_record_bytes(state, 512u64)
+    progress_record_dir(state)
+    progress_record_dir(state)
+
+    let snap1 = progress_snapshot(state, roots)
+    assert snap1.path == "/data"
+    assert snap1.bytes_seen == 3584u64
+    assert snap1.num_files == 2u64
+    assert snap1.num_dirs == 2u64
+    assert snap1.root_index == 0u64
+    assert snap1.op == ProgressOp.Indexing
+
+    progress_set_preparing(state)
+    let snap2 = progress_snapshot(state, roots)
+    assert snap2.op == ProgressOp.Preparing
+    assert snap2.bytes_seen == 3584u64
+
+    progress_reset_root(state, 1u64)
+    let snap3 = progress_snapshot(state, roots)
+    assert snap3.path == "/other"
+    assert snap3.bytes_seen == 0u64
+    assert snap3.num_files == 0u64
+    assert snap3.num_dirs == 0u64
+    assert snap3.root_index == 1u64
+    assert snap3.op == ProgressOp.Indexing
+
+    progress_finish(state)
+    assert progress_is_done(state)
+    assert progress_snapshot(state, roots).op == ProgressOp.Done
+
+    progress_close(move state)
+}
+
+test "disabled progress state is a zero-output no-op" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let roots: Vec<str> = ["/ignored"]
+        let state = progress_new(false)
+        assert !progress_is_enabled(state)
+
+        progress_reset_root(state, 0u64)
+        progress_record_file(state, 4096u64)
+        progress_record_bytes(state, 1024u64)
+        progress_record_dir(state)
+        progress_set_preparing(state)
+
+        let snap = progress_snapshot(state, roots)
+        assert snap.bytes_seen == 0u64
+        assert snap.num_files == 0u64
+        assert snap.num_dirs == 0u64
+
+        run_progress_loop(state, roots, OutputFormat.AutoIec, 1_000_000u64)
+        progress_finish(state)
+        progress_close(move state)
+
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out == ""
+    }
+}
+
+test "should_enable_progress honors tty, no_progress, and output_json" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        assert !should_enable_progress(ProgressConfig { no_progress: false, output_json: false })
+        assert !should_enable_progress(ProgressConfig { no_progress: true, output_json: false })
+        assert !should_enable_progress(ProgressConfig { no_progress: false, output_json: true })
+
+        std.sys.Stdio.Capture.set_tty(true)
+        assert should_enable_progress(ProgressConfig { no_progress: false, output_json: false })
+        assert !should_enable_progress(ProgressConfig { no_progress: true, output_json: false })
+        assert !should_enable_progress(ProgressConfig { no_progress: false, output_json: true })
+    }
+}
+
+test "run_progress_loop emits progress ticks and clears stderr cleanly on finish" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let roots: Vec<str> = ["/work"]
+        let state = progress_new(true)
+        progress_reset_root(state, 0u64)
+        progress_record_file(state, 2048u64)
+
+        scope {
+            let reporter = fork {
+                run_progress_loop(state, roots, OutputFormat.AutoIec, 1_000_000u64)
+            }
+            let wait_flag = std.sync.WaitFlag.new()
+            while std.sys.Stdio.Capture.stderr_bytes().is_empty() {
+                let _ = wait_flag.wait_timeout(1_000_000u64)
+            }
+            progress_set_preparing(state)
+            let before_len = std.sys.Stdio.Capture.stderr_bytes().len()
+            while std.sys.Stdio.Capture.stderr_bytes().len() == before_len {
+                let _ = wait_flag.wait_timeout(1_000_000u64)
+            }
+            std.sync.WaitFlag.close(move wait_flag)
+            progress_finish(state)
+            let _ = std.tasks.Task.join_ok(move reporter)
+        }
+        progress_close(move state)
+
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        let clear = progress_clear_sequence()
+        assert err_out.contains("Indexing: /work 1 files, 2.0Ki ... ")
+        assert err_out.contains("Preparing: /work 2.0Ki ... ")
+        assert err_out.ends_with(clear)
+    }
+}
+
+test "run_progress_loop writes nothing when finished before first tick" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let roots: Vec<str> = ["/fast"]
+        let state = progress_new(true)
+        progress_finish(state)
+
+        scope {
+            let reporter = fork {
+                run_progress_loop(state, roots, OutputFormat.AutoIec, 100_000_000u64)
+            }
+            let _ = std.tasks.Task.join_ok(move reporter)
+        }
+        progress_close(move state)
+
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out == ""
+    }
+}
+
+test "concurrent worker threads update atomic counters without loss" {
+    provide { std.tasks.PoolTasks } {
+        let roots: Vec<str> = ["/par"]
+        let state = progress_new(true)
+        std.tasks.parallel_for(4u64) { _ =>
+            for _ in 0..250u64 {
+                progress_record_file(state, 100u64)
+                progress_record_dir(state)
+            }
+        }
+        let snap = progress_snapshot(state, roots)
+        assert snap.num_files == 1000u64
+        assert snap.num_dirs == 1000u64
+        assert snap.bytes_seen == 100_000u64
+        progress_close(move state)
+    }
+}
