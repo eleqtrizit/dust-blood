@@ -2,6 +2,15 @@
 
 `dustblood` (installed as the `dustb` CLI binary) is a flag-compatible port of `dust` (v1.2.8) to the Blood programming language, with additional traversal and aggregation speed-ups.
 
+## Quick Start
+
+Install the latest prebuilt binary (macOS arm64, Linux x86_64 / arm64) into `~/.local/bin/dustb`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/eleqtrizit/dust-blood/main/install.sh | sh
+dustb
+```
+
 ## Benchmarks (`dust 1.2.8` vs `dustb 0.1.0`)
 
 Measured on `/usr/share` on a 32-core Linux host with a warm page cache (1 warmup run followed by 5 interleaved runs).
