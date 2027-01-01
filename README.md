@@ -28,13 +28,21 @@ See `DECISIONS.md` for full design rationale, per-optimization measurements, and
 
 ## Install
 
-### Prebuilt binaries
+### Quick install (macOS arm64, Linux x86_64 / arm64)
 
-Download a release archive (`dustb-<tag>-<os>-<arch>.tar.gz`) and its `.sha256` checksum from [GitHub Releases](https://github.com/eleqtrizit/dust-blood/releases), then extract `dustb` onto your `PATH`:
+Download and verify the latest release binary from [GitHub Releases](https://github.com/eleqtrizit/dust-blood/releases) into `~/.local/bin/dustb`:
 
 ```bash
-tar -xzf dustb-v0.1.0-linux-x86_64.tar.gz -C ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/eleqtrizit/dust-blood/main/install.sh | sh
 ```
+
+You can pin a release tag or choose a different install directory:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/eleqtrizit/dust-blood/main/install.sh | sh -s -- --version v0.1.0 --dir ~/.local/bin
+```
+
+Or download an archive (`dustb-<tag>-<os>-<arch>.tar.gz`) and its `.sha256` checksum manually from [GitHub Releases](https://github.com/eleqtrizit/dust-blood/releases) and extract `dustb` onto your `PATH`.
 
 ### Build from source
 

@@ -6,6 +6,7 @@ All source files live under `src/` in `namespace dustblood` with sibling `*_test
 ## Entry Points and Commands
 
 - **Binary entry:** `dustblood.main` (`src/main.blood`), installed globally as `dustb` (`~/.local/bin/dustb`)
+- **Release installer (`install.sh`):** POSIX `sh` `curl`-pipe installer that resolves the latest (or `--version`) GitHub Release for `macos-arm64`, `linux-x86_64`, or `linux-arm64`, verifies its `.sha256` checksum, and atomically installs `dustb` to `~/.local/bin/dustb` (or `--dir`/`DUSTB_INSTALL_DIR`)
 - **Task runner (`Justfile`):**
   - `just build`: builds optimized `target/dustblood` (`blood build --release dustblood.main -o target/dustblood`)
   - `just test`: runs unit tests (`blood test`)
